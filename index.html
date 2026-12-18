@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<title>AFTER THE REIGN — Rochdale v0.7</title>
+<title>AFTER THE REIGN — Rochdale v0.8</title>
 <style>
 :root{--ink:#f2f4f5;--muted:#aeb9c1;--glass:rgba(8,14,20,.72);--line:rgba(255,255,255,.16);--lime:#d5f36a;--amber:#ffc46b}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#101820;color:var(--ink);font-family:Inter,system-ui,"Segoe UI",Arial,sans-serif}
@@ -76,7 +76,7 @@ body.touch #bars{left:150px;bottom:14px;width:130px}
     <button id="talkBtn" class="mobbtn">TALK</button><button id="jumpBtn" class="mobbtn">JUMP</button><button id="runBtn" class="mobbtn">RUN</button></div>
 </div>
 <div id="start"><div class="card">
-  <div class="kicker">A GROUNDED OPEN-WORLD SANDBOX · v0.7</div>
+  <div class="kicker">A GROUNDED OPEN-WORLD SANDBOX · v0.8</div>
   <h1>AFTER<br><span>THE REIGN</span></h1>
   <p>Back in Rochdale with £120 and no name. Milkstone Road, Deeplish, the town centre, Newbold — meet people, take honest work, learn the back streets, and earn a reputation the town remembers.</p>
   <p id="saveInfo"></p>
@@ -5919,6 +5919,463 @@ const ATR_JOBS_BOARD = [
   }
 ];
 
+/*
+ * AFTER THE REIGN v0.8 — animation state machine for cast models.
+ *
+ * Layers on dev/bone-pose.js (poseCast). poseCast is an absolute pose from
+ * (phase, speed, punch/guard); this module owns everything poseCast does
+ * not: state selection, weight blending, gait phase, jump/land, turn-in-
+ * place, dodge roll, sit, talk gestures, carry pose, and footstep events
+ * synchronised to the actual gait phase (not a distance accumulator, so
+ * steps land when the foot plants, at any speed).
+ *
+ *   updateAnim(person, dt, input) -> events[]
+ *
+ *   person  rig object from makePerson()/addNPC() (uses .model, .phase;
+ *           state is stored on person.anim, created on first call)
+ *   input   {
+ *     speed:    m/s ground speed (required)
+ *     heading:  radians, for turn-in-place detection (optional)
+ *     vy:       vertical velocity; onGround: boolean (jump/land)
+ *     punchT:   seconds remaining of punch anim, punchDur: total (0.26)
+ *     punchSide:'R'|'L'
+ *     blocking: boolean
+ *     dodgeT:   seconds remaining, dodgeDur: total (0.46)
+ *     sitting:  boolean (bench/café/park), seatDrop: metres (default .42)
+ *     talking:  boolean (dialogue gesture loop)
+ *     carrying: boolean (two-handed box carry)
+ *     surface:  string passed through to footstep events
+ *     onFootstep(side, intensity, surface, state)  optional callback
+ *     onEvent(ev)  optional callback for every event
+ *   }
+ *   events: {type:'footstep',side,intensity,surface,state}
+ *           {type:'land',impact} {type:'punchPeak',side}
+ *           {type:'state',from,to}
+ *
+ * INTEGRATION (2 edits):
+ *   1. build.py: splice this file after bone-pose.js (marker or concat).
+ *   2. atr.js animPerson(): replace the poseCast line with
+ *        if(p.model&&typeof updateAnim==='function')
+ *          updateAnim(p,dt,{speed:moveSpeed,heading:p.heading,
+ *            ...(p.animInput||{})});
+ *      and set p.animInput at call sites:
+ *        player: player.rig.animInput={vy:player.vy,onGround:player.onGround,
+ *          heading:player.heading,carrying:carrying,
+ *          punchT:cp.punchAnimT,punchDur:.26,
+ *          punchSide:cp.punchArm>0?'R':'L',blocking:cp.blocking,
+ *          dodgeT:cp.dodgeT,dodgeDur:.46,
+ *          onFootstep:(side,i,surf)=>{if(typeof sfx!=='undefined')
+ *            sfx.footstep(surf||'pavement',i)}};
+ *        NPCs:   n.animInput={heading:n.heading,
+ *          talking:distP<3.4&&n.pause>0, sitting:!!n.sitting};
+ *      (cp is combat-police's state object; guard with typeof cp if the
+ *      splice order puts animPerson before it — read at call time, fine.)
+ *      Remove sound-v06's own stride accumulator for the player once this
+ *      is wired, or footsteps will double.
+ *   Procedural (non-cast) rigs: updateAnim also drives armL/armR/legL/legR
+ *   when person.model is absent, so locals get sit/talk/jump poses too;
+ *   animPerson's existing limb swings then fight it — gate those on
+ *   !p.anim (or delete them; this module covers walk swing).
+ *
+ * Sign conventions inherited from bone-pose.js (front = +Z, limbs hang -Y):
+ * thigh/arm forward swing = rotation.x < 0, knee flexion = +X,
+ * elbow flexion = -X, spine forward lean = +X.
+ */
+
+var ANIM_CFG = {
+  walkMax: 2.3,        // m/s: below = walk, above = jog
+  jogMax: 5.6,         // m/s: below = jog, above = sprint (player 2.6/5.2/8.6)
+  blendRate: 9,        // weight smoothing (1/s)
+  speedSmooth: 10,     // animated-speed smoothing (accel/decel feel)
+  plantOffset: 0.35,   // rad after max swing that the foot plants
+  landTime: 0.34,      // landing crouch duration
+  turnThreshold: 0.55  // rad/s heading change that triggers shuffle steps
+};
+
+function __animClamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+function __animLerp(a, b, t) { return a + (b - a) * t; }
+function __animDamp(cur, target, rate, dt) {
+  return __animLerp(cur, target, 1 - Math.exp(-rate * dt));
+}
+function __animSmooth(e0, e1, v) {
+  var t = __animClamp((v - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function __animAngleDelta(a, b) {
+  var d = (a - b) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+function createAnimState() {
+  return {
+    state: 'idle',
+    weights: { idle: 1, walk: 0, jog: 0, sprint: 0, air: 0, sit: 0 },
+    phase: 0, speed: 0, time: 0,
+    heading: null, turnRate: 0, turnAmt: 0,
+    wasGrounded: true, fallSpeed: 0, landT: 0, landImpact: 0,
+    punchAmt: 0, blockAmt: 0, sitAmt: 0, talkAmt: 0, carryAmt: 0,
+    dodgeAmt: 0, punchPeakFired: false,
+    lastPlantIndex: 0, events: []
+  };
+}
+
+/* Additive bone rotation on top of the poseCast pose. Uses the bone cache
+ * poseCast maintains on model.userData.__poseCast. */
+var __animEuler = null, __animQuat = null;
+function __animBones(model) {
+  var c = model && model.userData && model.userData.__poseCast;
+  return c && c.bones ? c.bones : null;
+}
+function __animRotate(bones, name, x, y, z) {
+  var bone = bones && bones[name];
+  if (!bone || typeof THREE === 'undefined') return;
+  if (!__animEuler) {
+    __animEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+    __animQuat = new THREE.Quaternion();
+  }
+  __animEuler.set(x || 0, y || 0, z || 0);
+  __animQuat.setFromEuler(__animEuler);
+  bone.quaternion.multiply(__animQuat);
+}
+function __animHipsOffset(bones, dx, dy, dz) {
+  var hips = bones && bones.Hips;
+  if (!hips) return;
+  hips.position.x += dx || 0;
+  hips.position.y += dy || 0;
+  hips.position.z += dz || 0;
+}
+
+function updateAnim(person, dt, input) {
+  if (!person || !(dt > 0)) return [];
+  input = input || {};
+  var a = person.anim || (person.anim = createAnimState());
+  if (person.phase != null && !a._phaseInit) {
+    a.phase = person.phase; a._phaseInit = true;
+    a.lastPlantIndex = Math.floor(
+      (a.phase - Math.PI / 2 - ANIM_CFG.plantOffset) / Math.PI);
+  }
+  a.time += dt;
+  a.events.length = 0;
+  function emit(ev) {
+    a.events.push(ev);
+    if (typeof input.onEvent === 'function') input.onEvent(ev);
+    if (ev.type === 'footstep' && typeof input.onFootstep === 'function')
+      input.onFootstep(ev.side, ev.intensity, ev.surface, ev.state);
+  }
+
+  var rawSpeed = Math.abs(Number.isFinite(input.speed) ? input.speed : 0);
+  a.speed = __animDamp(a.speed, rawSpeed, ANIM_CFG.speedSmooth, dt);
+  var speed = a.speed;
+  var grounded = input.onGround !== false;
+  var vy = Number.isFinite(input.vy) ? input.vy : 0;
+
+  /* ---- turn-in-place ---- */
+  if (Number.isFinite(input.heading)) {
+    if (a.heading != null) {
+      var rate = __animAngleDelta(input.heading, a.heading) / dt;
+      a.turnRate = __animDamp(a.turnRate, rate, 12, dt);
+    }
+    a.heading = input.heading;
+  }
+  var turning = grounded && speed < 0.6 &&
+    Math.abs(a.turnRate) > ANIM_CFG.turnThreshold;
+  a.turnAmt = __animDamp(a.turnAmt, turning ? 1 : 0, 10, dt);
+
+  /* ---- jump / land ---- */
+  if (!grounded) {
+    a.fallSpeed = Math.max(a.fallSpeed, -vy);
+  } else if (!a.wasGrounded) {
+    a.landImpact = __animClamp(a.fallSpeed / 9, 0.25, 1);
+    a.landT = ANIM_CFG.landTime;
+    emit({ type: 'land', impact: a.landImpact });
+    a.fallSpeed = 0;
+  }
+  a.wasGrounded = grounded;
+  if (a.landT > 0) a.landT = Math.max(0, a.landT - dt);
+  var landAmt = a.landT > 0
+    ? Math.sin((1 - a.landT / ANIM_CFG.landTime) * Math.PI) * a.landImpact
+    : 0;
+
+  /* ---- overlay envelopes ---- */
+  var punchDur = input.punchDur > 0 ? input.punchDur : 0.26;
+  var punchProg = input.punchT > 0
+    ? __animClamp(1 - input.punchT / punchDur, 0, 1) : -1;
+  var punchExt = 0, windup = 0;
+  if (punchProg >= 0) {
+    if (punchProg < 0.25) {           // windup: pull back
+      windup = Math.sin(punchProg / 0.25 * Math.PI / 2);
+    } else if (punchProg < 0.55) {    // strike
+      punchExt = Math.sin((punchProg - 0.25) / 0.30 * Math.PI / 2);
+    } else {                          // recover
+      punchExt = Math.cos((punchProg - 0.55) / 0.45 * Math.PI / 2);
+    }
+    if (punchExt > 0.92 && !a.punchPeakFired) {
+      a.punchPeakFired = true;
+      emit({ type: 'punchPeak', side: input.punchSide === 'L' ? 'L' : 'R' });
+    }
+  } else a.punchPeakFired = false;
+  a.punchAmt = punchExt;
+  a.blockAmt = __animDamp(a.blockAmt, input.blocking ? 1 : 0, 14, dt);
+  a.sitAmt = __animDamp(a.sitAmt, input.sitting ? 1 : 0, 7, dt);
+  a.talkAmt = __animDamp(a.talkAmt,
+    input.talking && speed < 0.4 && !input.sitting ? 1 : 0, 6, dt);
+  a.carryAmt = __animDamp(a.carryAmt, input.carrying ? 1 : 0, 8, dt);
+  var dodgeDur = input.dodgeDur > 0 ? input.dodgeDur : 0.46;
+  var dodgeProg = input.dodgeT > 0
+    ? __animClamp(1 - input.dodgeT / dodgeDur, 0, 1) : -1;
+  a.dodgeAmt = dodgeProg >= 0 ? Math.sin(dodgeProg * Math.PI) : 0;
+
+  /* ---- locomotion weights ---- */
+  var w = a.weights;
+  var sit = a.sitAmt;
+  var loco = grounded ? (1 - sit) : 0;
+  var targets = {
+    idle: loco * (1 - __animSmooth(0.15, 0.7, speed)),
+    walk: loco * __animSmooth(0.15, 0.7, speed) *
+          (1 - __animSmooth(ANIM_CFG.walkMax - 0.4, ANIM_CFG.walkMax + 0.5, speed)),
+    jog: loco * __animSmooth(ANIM_CFG.walkMax - 0.4, ANIM_CFG.walkMax + 0.5, speed) *
+         (1 - __animSmooth(ANIM_CFG.jogMax - 0.5, ANIM_CFG.jogMax + 0.7, speed)),
+    sprint: loco * __animSmooth(ANIM_CFG.jogMax - 0.5, ANIM_CFG.jogMax + 0.7, speed),
+    air: grounded ? 0 : 1,
+    sit: sit
+  };
+  for (var k in targets)
+    w[k] = __animDamp(w[k], targets[k], ANIM_CFG.blendRate, dt);
+
+  var dominant = 'idle', best = -1;
+  for (var s in w) if (w[s] > best) { best = w[s]; dominant = s; }
+  if (dodgeProg >= 0) dominant = 'dodge';
+  else if (punchProg >= 0) dominant = 'punch';
+  else if (a.blockAmt > 0.5) dominant = 'block';
+  else if (landAmt > 0.35) dominant = 'land';
+  else if (a.turnAmt > 0.5 && dominant === 'idle') dominant = 'turn';
+  else if (a.talkAmt > 0.5 && dominant === 'idle') dominant = 'talk';
+  if (dominant !== a.state) {
+    emit({ type: 'state', from: a.state, to: dominant });
+    a.state = dominant;
+  }
+
+  /* ---- gait phase + footstep sync ---- */
+  var stepLen = __animClamp(0.55 + speed * 0.13, 0.7, 1.7);
+  var moveWeight = w.walk + w.jog + w.sprint;
+  if (grounded && speed > 0.05)
+    a.phase += Math.PI * speed * dt / stepLen;
+  if (a.turnAmt > 0.05 && speed < 0.6)
+    a.phase += Math.abs(a.turnRate) * dt * 1.1 * a.turnAmt;
+  person.phase = a.phase;
+
+  var plantIndex = Math.floor(
+    (a.phase - Math.PI / 2 - ANIM_CFG.plantOffset) / Math.PI);
+  if (plantIndex !== a.lastPlantIndex) {
+    var steps = Math.abs(plantIndex - a.lastPlantIndex);
+    a.lastPlantIndex = plantIndex;
+    if (grounded && moveWeight > 0.35 && speed > 0.4 && sit < 0.5) {
+      for (var i = 0; i < Math.min(steps, 2); i++) {
+        var idx = plantIndex - (steps - 1 - i);
+        emit({
+          type: 'footstep',
+          side: ((idx % 2) + 2) % 2 === 0 ? 'L' : 'R',
+          intensity: __animClamp(0.3 + speed / 9, 0.3, 1),
+          surface: input.surface || null,
+          state: dominant
+        });
+      }
+    }
+  }
+
+  /* ---- base pose via poseCast ---- */
+  var model = person.model || null;
+  var poseSpeed = grounded ? speed * (1 - sit) : 0;
+  if (model && typeof poseCast === 'function') {
+    poseCast(model, a.phase, poseSpeed, {
+      time: a.time,
+      punch: punchExt,
+      punchSide: input.punchSide === 'L' ? 'L' : 'R',
+      guard: a.blockAmt > 0.03 || punchProg >= 0,
+      intensity: 1 - 0.55 * a.carryAmt
+    });
+  }
+
+  /* ---- overlays (additive, after poseCast) ---- */
+  var bones = __animBones(model);
+  if (bones) {
+    var t = a.time;
+    if (windup > 0) {  // punch windup: shoulder back, chest counter-yaw
+      var side = input.punchSide === 'L' ? 'L' : 'R';
+      __animRotate(bones, side + '_UpperArm', 0.38 * windup, 0, 0);
+      __animRotate(bones, 'Chest', 0,
+        (side === 'R' ? -1 : 1) * 0.22 * windup, 0);
+      __animHipsOffset(bones, 0, -0.02 * windup, 0);
+    }
+    if (a.blockAmt > 0.01) {  // crossed forearms, braced lean back
+      var b = a.blockAmt;
+      __animRotate(bones, 'L_Forearm', -0.25 * b, 0.55 * b, 0);
+      __animRotate(bones, 'R_Forearm', -0.25 * b, -0.55 * b, 0);
+      __animRotate(bones, 'Spine', -0.10 * b, 0, 0);
+      __animHipsOffset(bones, 0, -0.05 * b, -0.03 * b);
+    }
+    if (a.carryAmt > 0.01 && punchProg < 0) {  // two-handed carry
+      var cAmt = a.carryAmt;
+      __animRotate(bones, 'L_UpperArm', -0.55 * cAmt, 0, -0.12 * cAmt);
+      __animRotate(bones, 'R_UpperArm', -0.55 * cAmt, 0, 0.12 * cAmt);
+      __animRotate(bones, 'L_Forearm', -0.85 * cAmt, 0, 0);
+      __animRotate(bones, 'R_Forearm', -0.85 * cAmt, 0, 0);
+      __animRotate(bones, 'Spine', 0.06 * cAmt, 0, 0);
+    }
+    if (a.talkAmt > 0.01) {  // conversation gestures
+      var gAmt = a.talkAmt;
+      var g1 = Math.sin(t * 2.3), g2 = Math.sin(t * 1.7 + 1.3);
+      __animRotate(bones, 'R_UpperArm', -(0.42 + 0.22 * g1) * gAmt, 0, -0.1 * gAmt);
+      __animRotate(bones, 'R_Forearm', -(0.75 + 0.35 * Math.sin(t * 3.1)) * gAmt, 0, 0);
+      __animRotate(bones, 'L_UpperArm', -(0.25 + 0.18 * g2) * gAmt, 0, 0.1 * gAmt);
+      __animRotate(bones, 'L_Forearm', -0.55 * gAmt, 0, 0);
+      __animRotate(bones, 'Head', 0.07 * Math.sin(t * 2.9) * gAmt,
+        0.10 * Math.sin(t * 0.9) * gAmt, 0.04 * Math.sin(t * 1.4) * gAmt);
+      __animRotate(bones, 'Chest', 0.03 * gAmt, 0.05 * g2 * gAmt, 0);
+    }
+    if (a.turnAmt > 0.01) {  // shuffle lean into the turn
+      var dir = a.turnRate > 0 ? 1 : -1;
+      __animRotate(bones, 'Hips', 0, 0, -0.06 * dir * a.turnAmt);
+      __animRotate(bones, 'Chest', 0, 0.18 * dir * a.turnAmt, 0);
+      __animRotate(bones, 'Head', 0, 0.25 * dir * a.turnAmt, 0);
+    }
+    if (!grounded) {  // jump rise vs fall
+      var air = w.air;
+      if (vy > 0.5) {       // rising: lead knee up, arms reach
+        __animRotate(bones, 'L_Thigh', -0.75 * air, 0, 0);
+        __animRotate(bones, 'L_Shin', 0.95 * air, 0, 0);
+        __animRotate(bones, 'R_Thigh', 0.35 * air, 0, 0);
+        __animRotate(bones, 'R_Shin', 0.45 * air, 0, 0);
+        __animRotate(bones, 'L_UpperArm', -1.9 * air, 0, 0.35 * air);
+        __animRotate(bones, 'R_UpperArm', -1.5 * air, 0, -0.35 * air);
+        __animRotate(bones, 'Spine', -0.08 * air, 0, 0);
+      } else {              // falling: scissor, arms out for balance
+        var sc = Math.sin(t * 5.5) * 0.3 * air;
+        __animRotate(bones, 'L_Thigh', (-0.25 + sc), 0, 0);
+        __animRotate(bones, 'R_Thigh', (-0.25 - sc), 0, 0);
+        __animRotate(bones, 'L_Shin', 0.5 * air, 0, 0);
+        __animRotate(bones, 'R_Shin', 0.5 * air, 0, 0);
+        __animRotate(bones, 'L_UpperArm', -0.4 * air, 0, 0.95 * air);
+        __animRotate(bones, 'R_UpperArm', -0.4 * air, 0, -0.95 * air);
+        __animRotate(bones, 'Spine', 0.14 * air, 0, 0);
+      }
+    }
+    if (landAmt > 0.01) {  // landing crouch, spring out via landT curve
+      __animHipsOffset(bones, 0, -0.17 * landAmt, 0);
+      __animRotate(bones, 'L_Thigh', -0.65 * landAmt, 0, 0);
+      __animRotate(bones, 'R_Thigh', -0.65 * landAmt, 0, 0);
+      __animRotate(bones, 'L_Shin', 0.95 * landAmt, 0, 0);
+      __animRotate(bones, 'R_Shin', 0.95 * landAmt, 0, 0);
+      __animRotate(bones, 'Spine', 0.32 * landAmt, 0, 0);
+      __animRotate(bones, 'L_UpperArm', -0.7 * landAmt, 0, 0.2 * landAmt);
+      __animRotate(bones, 'R_UpperArm', -0.7 * landAmt, 0, -0.2 * landAmt);
+    }
+    if (sit > 0.01) {  // seated: thighs forward, shins down, hips on seat
+      var drop = Number.isFinite(input.seatDrop) ? input.seatDrop : 0.42;
+      __animHipsOffset(bones, 0, -drop * sit, -0.06 * sit);
+      __animRotate(bones, 'L_Thigh', -1.45 * sit, 0, 0.05 * sit);
+      __animRotate(bones, 'R_Thigh', -1.45 * sit, 0, -0.05 * sit);
+      __animRotate(bones, 'L_Shin', 1.42 * sit, 0, 0);
+      __animRotate(bones, 'R_Shin', 1.42 * sit, 0, 0);
+      __animRotate(bones, 'L_Foot', -0.1 * sit, 0, 0);
+      __animRotate(bones, 'R_Foot', -0.1 * sit, 0, 0);
+      __animRotate(bones, 'Spine', 0.07 * sit, 0, 0);
+      if (a.talkAmt < 0.1) {  // hands resting toward knees
+        __animRotate(bones, 'L_UpperArm', -0.38 * sit, 0, 0.06 * sit);
+        __animRotate(bones, 'R_UpperArm', -0.38 * sit, 0, -0.06 * sit);
+        __animRotate(bones, 'L_Forearm', -0.35 * sit, 0, 0);
+        __animRotate(bones, 'R_Forearm', -0.35 * sit, 0, 0);
+      }
+    }
+    if (dodgeProg >= 0) {  // tuck; the roll itself is on the model below
+      var dk = a.dodgeAmt;
+      __animRotate(bones, 'L_Thigh', -1.5 * dk, 0, 0);
+      __animRotate(bones, 'R_Thigh', -1.5 * dk, 0, 0);
+      __animRotate(bones, 'L_Shin', 1.9 * dk, 0, 0);
+      __animRotate(bones, 'R_Shin', 1.9 * dk, 0, 0);
+      __animRotate(bones, 'Spine', 0.65 * dk, 0, 0);
+      __animRotate(bones, 'Head', 0.4 * dk, 0, 0);
+      __animRotate(bones, 'L_UpperArm', -1.1 * dk, 0, 0.3 * dk);
+      __animRotate(bones, 'R_UpperArm', -1.1 * dk, 0, -0.3 * dk);
+      __animRotate(bones, 'L_Forearm', -1.2 * dk, 0, 0);
+      __animRotate(bones, 'R_Forearm', -1.2 * dk, 0, 0);
+    }
+  }
+
+  /* Dodge roll: rotate the whole model about a centre ~0.85 m up so it
+   * rolls over the ground instead of around its feet. Restored after. */
+  if (model) {
+    if (dodgeProg >= 0) {
+      var ang = dodgeProg * Math.PI * 2;
+      var R = 0.85;
+      model.rotation.x = ang;
+      model.position.y = R * (1 - Math.cos(ang));
+      model.position.z = R * Math.sin(ang);
+      a._rolling = true;
+    } else if (a._rolling) {
+      model.rotation.x = 0;
+      model.position.y = 0;
+      model.position.z = 0;
+      a._rolling = false;
+    }
+  }
+
+  /* Procedural-rig fallback (locals without cast models). */
+  if (!model && person.legL) {
+    var sw = __animClamp(speed / 3, 0, 1) * 0.62;
+    var s = Math.sin(a.phase);
+    person.legL.rotation.x = s * sw;
+    person.legR.rotation.x = -s * sw;
+    person.armL.rotation.x = -s * sw * 0.8;
+    person.armR.rotation.x = s * sw * 0.8;
+    if (sit > 0.01) {
+      person.legL.rotation.x = person.legR.rotation.x = -1.45 * sit;
+      person.armL.rotation.x = person.armR.rotation.x = -0.38 * sit;
+      if (person.g) person.g.position.y = -0.42 * sit;
+    } else if (person.g && grounded) {
+      person.g.position.y =
+        Math.abs(Math.cos(a.phase)) * 0.045 * __animClamp(speed / 3, 0, 1) -
+        0.12 * landAmt;
+    }
+    if (!grounded) {
+      person.legL.rotation.x = -0.7; person.legR.rotation.x = 0.35;
+      person.armL.rotation.x = person.armR.rotation.x = -2.0;
+    }
+    if (a.talkAmt > 0.01) {
+      person.armR.rotation.x =
+        -(0.42 + 0.22 * Math.sin(a.time * 2.3)) * a.talkAmt;
+      person.armL.rotation.x =
+        -(0.25 + 0.18 * Math.sin(a.time * 1.7 + 1.3)) * a.talkAmt;
+    }
+    if (a.blockAmt > 0.01)
+      person.armL.rotation.x = person.armR.rotation.x = -1.35 * a.blockAmt;
+    if (punchExt > 0) {
+      var arm = input.punchSide === 'L' ? person.armL : person.armR;
+      arm.rotation.x = -1.5 * punchExt + 0.4 * windup;
+    }
+  }
+
+  return a.events;
+}
+
+/* QA / debug */
+if (typeof window !== 'undefined') {
+  window.__ATR_ANIM = {
+    cfg: ANIM_CFG,
+    state: function (person) {
+      var a = person && person.anim;
+      return a ? { state: a.state, weights: a.weights, phase: a.phase,
+                   speed: a.speed, turnRate: a.turnRate } : null;
+    }
+  };
+}
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { updateAnim: updateAnim, createAnimState: createAnimState,
+                     ANIM_CFG: ANIM_CFG };
+}
+
 'use strict';
 /* AFTER THE REIGN v0.2 — North Quarter slice. Single-file build, no external assets. */
 const $=id=>document.getElementById(id);
@@ -6258,6 +6715,565 @@ const asdaSign=new THREE.Mesh(new THREE.PlaneGeometry(9,1.6),
  new THREE.MeshBasicMaterial({map:signTex('ASDA · DANE STREET','#1e6b3a','#ffffff')}));
 asdaSign.position.set(-45.4,9,-16);asdaSign.rotation.y=Math.PI/2;scene.add(asdaSign);
 POI.home={x:-20,z:7.2,name:'your room above the café'};
+/* ============================================================================
+   AFTER THE REIGN — WORLD DETAIL PASS (v0.8 lane)
+   Roundabout, semi-detached row, playground, station car park, loading-yard
+   props, graffiti murals, hanging baskets, alley wheelie bins and a
+   canal-style riverside towpath with narrowboats.
+
+   INTEGRATION (important):
+   1) Paste/splice this file immediately BEFORE the existing line
+          buildStatic();buildInstanced();
+      in atr.js. Almost everything here records transforms through SI()/I();
+      if it is pasted after buildStatic()/buildInstanced(), those instances
+      will never be built. Suggested build.py splice: add a marker tuple
+      mapping a WORLD_V08 marker comment to "world-v08.js", with that marker
+      placed on the line before buildStatic();buildInstanced();.
+   2) It needs only existing world-build globals: THREE, scene, BOX, CYL, SPH,
+      ICO, MAT, M, SI, I, collide and signTex. It deliberately does NOT call
+      the global rnd(): a local seeded RNG is used so integrating this file
+      cannot reshuffle the existing town/NPC/car random sequence.
+   3) ROUNDABOUT TRAFFIC PATH (required if the island is integrated):
+      The island is at the south junction (32,64). The current cross route
+      corner laneLoop([32,64]) lands at about (33.45,65.45), inside the
+      island's swept area, so traffic must not keep that single waypoint.
+      WORLD_V08.roundaboutArc is a ready-made UK-circulation arc for the
+      existing cross route's westbound -> northbound movement. Replace:
+          const cross=laneLoop([[32,-64],[64,-64],[64,64],[32,64]]);
+      with lane-offset corners for the first three corners plus the arc, e.g.
+          const cross=[...laneLoop([[32,-64],[64,-64],[64,64],[32,64]])
+                         .slice(0,3), ...WORLD_V08.roundaboutArc];
+      The arc points are already lane-offset; do NOT pass them through
+      laneLoop() again. It enters from the east arm, circulates with the
+      island on the driver's right, and exits north on the Milkstone Road
+      lane (x ~= 33.45). Other future routes should use
+      WORLD_V08.roundaboutPoint(angleDeg, radius) to build their own arcs:
+      angle 0=east, 90=south, 180=west, 270=north in map x/z coordinates,
+      increasing angle follows UK circulation around this island.
+      Player driving already collides with the island/splitters via AABBs.
+   4) Optional follow-ups: add the roundabout/semis/playground/car park to
+      the full-screen map, and let routines-v07 use the towpath pavement
+      line (x ~= 7) and playground benches as idle destinations.
+
+   PLACEMENT NOTES (checked against the v0.7 relay layout):
+   - Roundabout: existing south junction (32,64); no building moves needed.
+   - Semis + playground: south-west strip below Milnrow Road (z ~= 78),
+     filling the empty Newbold edge without touching existing terraces.
+   - Car park: station side, centre (20,78), west of the station approach;
+     entrance from the z=64 road, clear of spawn (44,76) and Haji's.
+   - Loading props: existing industrial yard band z ~= 40-42, kept clear of
+     shutter centres and the z=32/z=64 traffic lanes.
+   - Towpath: east bank of the River Roch (x ~= 7), in segments that stop
+     for the z=0 and z=32 bridges and the market square.
+   - Bins: the back-alley gaps between the z=12/z=24 terrace rows, with
+     walking gaps left every few metres.
+
+   DRAW-CALL COST (estimate, main pass):
+   - 838 recorded instances (stub-harness counted), collapsing into SI/I
+     buckets. Many buckets already exist in the town (I win/lit/door/chim/
+     post/bin/lampHead/pool/bench; SI slate/hedge/stallWood/canopy/trunk/
+     leaf), so the incremental cost is roughly 50-60 main-pass draws plus
+     ~6 shadow-pass draws (semi bodies/roofs, boat cabins; most props are
+     deliberately cast=false).
+   - Immediate meshes: 16 planes (4 murals + 12 signs), counted above.
+   - No new lights, no per-frame update, no textures beyond 4 mural
+     canvases (512x256) and the existing signTex canvases.
+   - WORLD_V08.stats reports the exact instance/mesh counts recorded.
+   ========================================================================== */
+const WORLD_V08=(()=>{
+'use strict';
+/* local deterministic RNG — never touch the town's global rnd() sequence */
+let _s=0xA77E12;const wr=()=>{_s=(_s*1664525+1013904223)>>>0;return _s/4294967296};
+const wpick=a=>a[Math.floor(wr()*a.length)];
+const stats={instances:0,immediateMeshes:0,colliders:0,byFeature:{}};
+let feature='misc';
+function count(n=1){stats.instances+=n;stats.byFeature[feature]=(stats.byFeature[feature]||0)+n}
+function col(x,z,w,d,h){collide(x,z,w,d,h);stats.colliders++}
+/* SI wrappers: b=box, cy=cylinder (d=diameter), sp=sphere (d=diameter),
+   ic=icosahedron (r=radius). Rotations are radians, SI order rx,ry,rz. */
+function b(mat,x,y,z,sx,sy,sz,cast=false,rx=0,ry=0,rz=0){
+ count();SI(BOX,mat,x,y,z,sx,sy,sz,cast,rx,ry,rz)}
+function cy(mat,x,y,z,d,h,cast=false,rx=0,ry=0,rz=0){
+ count();SI(CYL,mat,x,y,z,d,h,d,cast,rx,ry,rz)}
+function sp(mat,x,y,z,d,cast=false){count();SI(SPH,mat,x,y,z,d,d,d,cast)}
+function ic(mat,x,y,z,r,cast=false){count();SI(ICO,mat,x,y,z,r,r,r,cast)}
+function ii(k,x,y,z,sx,sy,sz,ry=0){count();I(k,x,y,z,sx,sy,sz,ry)}
+function plane(mat,x,y,z,w,h,ry=0,rx=0){const o=new THREE.Mesh(
+ new THREE.PlaneGeometry(w,h),mat);o.position.set(x,y,z);
+ o.rotation.set(rx,ry,0);scene.add(o);stats.immediateMeshes++;return o}
+function sign(text,bg,fg,x,y,z,w,h,ry=0){
+ return plane(new THREE.MeshBasicMaterial({map:signTex(text,bg,fg),
+  side:THREE.DoubleSide}),x,y,z,w,h,ry)}
+
+/* shared local materials (created once so SI buckets stay merged) */
+const gravel=M(0x9a8f7a,1), rubberRed=M(0x8a4a42,1), rubberBlue=M(0x42586e,1),
+ binGreen=M(0x2f5c3a,.8), binBrown=M(0x5c4632,.8), binGrey=M(0x4a4f52,.8),
+ boatRed=M(0x7a2e2a,.55,.15), boatBlue=M(0x274b63,.55,.15),
+ flowerPink=M(0xc96a8a,.9), flowerYellow=M(0xe3c34e,.9),
+ flowerPurple=M(0x7a5a9e,.9), metal=MAT.concrete, pallet=MAT.crate,
+ wrap=MAT.white, coneOrange=M(0xc95e2a,.8);
+
+/* ============================ ROUNDABOUT ============================ */
+feature='roundabout';
+const RB={x:32,z:64,islandR:4.3,laneR:6.8};
+function roundaboutPoint(angleDeg,radius=RB.laneR){
+ const a=angleDeg*Math.PI/180;
+ return[RB.x+Math.cos(a)*radius,RB.z+Math.sin(a)*radius]}
+/* westbound (from east arm) -> northbound (Milkstone Rd) arc, lane-offset */
+const roundaboutArc=[[39.5,65.45],[36.8,68.8],[32,70.8],[27.2,68.8],
+ [25.2,64],[27.2,59.2],[32,57.2],[36.8,59.2],[34.6,54.5],[33.45,50]];
+(function roundabout(){
+ const{x,z}=RB;
+ cy(MAT.asphalt,x,.045,z,17.4,.09);                 // circulatory carriageway
+ cy(MAT.kerb,x,.13,z,9.1,.26);                      // island kerb ring
+ cy(MAT.grass,x,.2,z,8.6,.3);                       // planted island
+ cy(MAT.stone,x,.34,z,3.4,.14);                     // centre stone bed
+ /* shrubs + one small tree on the island */
+ for(let i=0;i<9;i++){const a=i/9*Math.PI*2;
+  ic(i%2?MAT.hedge:MAT.leaf2,x+Math.cos(a)*3.1,.62,z+Math.sin(a)*3.1,.62,true)}
+ cy(MAT.trunk,x,1.15,z,.3,1.7,true);
+ ic(MAT.leaf,x,2.75,z,1.35,true);ic(MAT.leaf2,x+.65,2.25,z+.35,.9,true);
+ for(let i=0;i<12;i++){const a=wr()*Math.PI*2,r=1.2+wr()*2.4;
+  sp(wpick([flowerPink,flowerYellow,flowerPurple]),
+   x+Math.cos(a)*r,.42,z+Math.sin(a)*r,.2)}
+ /* island collision: centre + quadrant AABBs approximate the circle */
+ col(x,z,5.4,5.4,1);
+ for(const sx of[-2.5,2.5])for(const sz of[-2.5,2.5])col(x+sx,z+sz,3.2,3.2,1);
+ /* splitter islands on the four approaches (kept clear of the arc) */
+ for(const[px,pz,w,d]of[[20.5,64,5,1.3],[43.5,64,5,1.3],
+                         [32,52.5,1.3,5],[32,75.5,1.3,5]]){
+  b(MAT.kerb,px,.16,pz,w,.32,d);b(MAT.grass,px,.34,pz,w-.35,.08,d-.35);
+  col(px,pz,w,d,.7);
+  cy(MAT.dark,px+(w>d?Math.sign(px-x)*2.1:0),1.5,
+     pz+(d>w?Math.sign(pz-z)*2.1:0),.1,3);
+  sp(MAT.amber,px+(w>d?Math.sign(px-x)*2.1:0),3.05,
+     pz+(d>w?Math.sign(pz-z)*2.1:0),.34)}
+ /* give-way double dashes on each entry lane */
+ const entries=[[40.5,65.6,0],[23.5,62.4,0],[33.6,55.5,1],[30.4,72.5,1]];
+ for(const[ex,ez,vert]of entries)for(let i=-1;i<=1;i++){
+  if(vert)b(MAT.marking,ex+i*1.15,.06,ez,.85,.025,.32);
+  else b(MAT.marking,ex,.06,ez+i*1.15,.32,.025,.85)}
+ /* circulating direction arrows (tangential, UK circulation) */
+ for(const a of[20,110,200,290]){const[ax,az]=roundaboutPoint(a);
+  b(MAT.marking,ax,.065,az,.34,.025,1.5,false,0,-(a+90)*Math.PI/180,0);
+  const[hx,hz]=roundaboutPoint(a+9);
+  b(MAT.marking,hx,.065,hz,.8,.025,.8,false,0,-(a+45)*Math.PI/180,0)}
+ /* chevron signs on the island facing south/east approaches */
+ sign('‹ ‹ ‹','#1d3a8c','#ffffff',x,1.15,z+4.45,3.4,.85,0);
+ sign('‹ ‹ ‹','#1d3a8c','#ffffff',x+4.45,1.15,z,3.4,.85,Math.PI/2);
+ sign('DEEPLISH','#f2f0e6','#1c2b1c',x,1.9,z+4.45,2.6,.5,0);
+})();
+
+/* ===================== SEMI-DETACHED HOUSES ===================== */
+feature='semis';
+(function semis(){
+ const pairs=[[-54,MAT.brickRed],[-42,MAT.renderCream]];
+ for(const[cx,mat]of pairs){
+  const cz=78,w=11,d=9,h=6.2,fz=cz-d/2; // fronts face north to Milnrow Rd
+  b(mat,cx,h/2,cz,w,h,d,true);col(cx,cz,w,d,h);
+  b(MAT.brickDark,cx,h/2,fz-.03,.22,h,.08);          // party-wall seam
+  /* pitched roof (ridge along x) + shared chimney */
+  const rise=2.2,len=Math.hypot(d/2+.4,rise),ang=Math.atan2(rise,d/2+.4);
+  for(const s of[-1,1])b(MAT.slate,cx,h+rise/2,cz+s*(d/4+.1),w+.5,.14,len,
+   true,s*ang,0,0);
+  b(MAT.slate,cx,h+rise+.02,cz,w+.5,.16,.3,true);
+  ii('chim',cx,h+rise+.55,cz,.8,1.7,.8);
+  for(const side of[-1,1]){const hx=cx+side*2.75;
+   /* bay window with its own little roof */
+   b(mat,hx,1.45,fz-.55,2.7,2.9,1.1,true);
+   b(MAT.slate,hx,3.05,fz-.6,3,.14,1.45,false,-.32,0,0);
+   ii(wr()<.3?'lit':'win',hx,1.6,fz-1.13,2.1,1.6,.07);
+   /* porch + door (doors sit either side of the party wall) */
+   const dx=cx+side*.95;
+   b(MAT.white,dx,1.25,fz-.35,1.5,2.5,.7);
+   b(MAT.slate,dx,2.62,fz-.45,1.8,.12,1.05,false,-.3,0,0);
+   ii('door',dx,1.05,fz-.72,1,2.1,.08);
+   /* upper windows */
+   ii(wr()<.3?'lit':'win',hx,4.55,fz-.04,1.5,1.35,.07);
+   ii(wr()<.3?'lit':'win',dx,4.55,fz-.04,1,1.35,.07);
+   /* front garden: lawn, path, hedge with gate gap */
+   b(MAT.grass,hx,.05,71.2,5.1,.1,3.4);
+   b(MAT.pavement,dx,.07,71.2,1.1,.12,3.4);
+   b(MAT.hedge,hx-side*1.55,.38,69.7,2.2,.76,.4);
+   b(MAT.hedge,hx+side*1.9,.38,69.7,1.5,.76,.4);
+   /* one driveway per pair (left house), kerb dropped visually */
+   if(side<0){b(MAT.asphalt,hx+1.2,.06,71.2,2.6,.12,3.6);
+    b(MAT.marking,hx+1.2,.13,69.55,2.6,.03,.18)}
+   /* side path + gate for the outer house */
+   b(MAT.pavement,cx+side*(w/2+.55),.06,cz,1.1,.12,d);
+  }
+  /* back garden fence + shed + washing line poles */
+  b(MAT.stallWood,cx,.75,cz+d/2+2.4,w,1.5,.14);col(cx,cz+d/2+2.4,w,.2,1.5);
+  b(MAT.stallWood,cx-3.6,1.05,cz+d/2+1.2,2.2,2.1,1.6);
+  b(MAT.slate,cx-3.6,2.2,cz+d/2+1.2,2.4,.1,1.8,false,.16,0,0);
+  col(cx-3.6,cz+d/2+1.2,2.2,1.6,2.2);
+  for(const px of[cx+1.5,cx+4.4])cy(metal,px,1.1,cz+d/2+1.4,.07,2.2);
+  b(MAT.white,cx+2.95,2.12,cz+d/2+1.4,2.9,.03,.03);
+ }
+ /* street trees + a post box on the semi frontage */
+ for(const tx of[-48,-36]){cy(MAT.trunk,tx,1.1,70.4,.32,2.2,true);
+  ic(MAT.leaf,tx,3.1,70.4,1.5,true);ic(MAT.leaf2,tx+.7,2.5,70.7,1,true);
+  col(tx,70.4,.5,.5,3)}
+ b(MAT.red,-35.2,.75,70.3,.62,1.5,.62);col(-35.2,70.3,.62,.62,1.5);
+ b(MAT.black,-35.2,1.18,69.97,.4,.07,.05);
+})();
+
+/* ========================= PLAYGROUND ========================= */
+feature='playground';
+(function playground(){
+ const cx=-16,cz=78,w=18,d=15,x1=cx-w/2,x2=cx+w/2,z1=cz-d/2,z2=cz+d/2;
+ /* rubber safety surface in two-tone tiles */
+ for(let i=0;i<6;i++)for(let j=0;j<5;j++)
+  b((i+j)%2?rubberRed:rubberBlue,x1+1.5+i*3,.045,z1+1.5+j*3,2.94,.09,2.94);
+ b(MAT.grass,cx,.02,z2+1.6,w+3,.06,3); // grass apron behind
+ /* low fence with a gate gap on the north side */
+ const fenceRun=(fx,fz,len,vert)=>{
+  const n=Math.floor(len/2);
+  for(let i=0;i<=n;i++){const t=-len/2+i*(len/n);
+   ii('post',vert?fx:fx+t,.55,vert?fz+t:fz,.08,1.1,.08)}
+  for(const ry of[.45,.95])
+   b(metal,fx,ry,fz,vert?.05:len,.05,vert?len:.05)};
+ fenceRun(cx-5.5,z1,7,false);fenceRun(cx+5.5,z1,7,false); // gate gap x -18..-14
+ fenceRun(cx,z2,w,false);fenceRun(x1,cz,d,true);fenceRun(x2,cz,d,true);
+ col(cx-5.5,z1,7,.25,1.1);col(cx+5.5,z1,7,.25,1.1);
+ col(cx,z2,w,.25,1.1);col(x1,cz,.25,d,1.1);col(x2,cz,.25,d,1.1);
+ sign('PLAY AREA','#2e4a3a','#eaffea',cx-5.5,1.45,z1-.06,3.2,.55,Math.PI);
+ /* swings: A-frame, top bar, two seats on chains */
+ const sx=cx-5.2,sz=cz-2.5;
+ for(const ex of[-2.6,2.6])for(const ez of[-.85,.85])
+  cy(metal,sx+ex,1.25,sz+ez*.55,.11,2.9,false,ez>0?.5:-.5,0,0);
+ cy(metal,sx,2.55,sz,.12,5.6,false,0,0,Math.PI/2);
+ for(const seatX of[-1.35,1.35]){
+  for(const ch of[-.28,.28])cy(MAT.dark,sx+seatX+ch,1.75,sz,.035,1.6);
+  b(MAT.black,sx+seatX,.92,sz,.72,.07,.34)}
+ col(sx,sz,5.6,1.6,2.6);
+ /* slide: platform, ladder, chute */
+ const lx=cx+4.6,lz=cz-3.4;
+ b(MAT.canopyBlue,lx,1.55,lz,1.7,.14,1.7);
+ for(const px of[-.75,.75])for(const pz of[-.75,.75])
+  cy(metal,lx+px,.78,lz+pz,.1,1.56);
+ b(MAT.amber,lx,2.15,lz-.8,1.7,1.05,.08);            // platform guard
+ b(MAT.red,lx,1.02,lz+2.15,1.05,.1,3.6,false,.62,0,0); // chute
+ for(const rx of[-.58,.58])b(MAT.red,lx+rx,1.14,lz+2.15,.08,.3,3.6,false,.62,0,0);
+ for(let i=0;i<4;i++)b(metal,lx,.35+i*.4,lz-1.25,.9,.06,.08);
+ for(const rx of[-.5,.5])cy(metal,lx+rx,.8,lz-1.25,.07,1.6);
+ col(lx,lz+1,1.9,4.6,2.2);
+ /* climbing frame dome-ish bars */
+ const kx=cx+5.4,kz=cz+3.6;
+ for(let i=0;i<4;i++){const a=i*Math.PI/4;
+  cy(MAT.canopyGreen,kx,1.05,kz,.09,3.1,false,Math.PI/2.6*Math.cos(a),a,
+     Math.PI/2.6*Math.sin(a))}
+ cy(MAT.canopyGreen,kx,1.55,kz,.09,2.6,false,0,0,Math.PI/2);
+ cy(MAT.canopyGreen,kx,1.55,kz,.09,2.6,false,Math.PI/2,0,0);
+ col(kx,kz,2.8,2.8,2.1);
+ /* seesaw + spring rider + benches + litter bin */
+ const ex=cx-4.6,ez=cz+3.8;
+ b(MAT.concrete,ex,.3,ez,.7,.6,.7);
+ b(MAT.canopyBlue,ex,.78,ez,3.6,.1,.42,false,0,.5,.1);
+ for(const s of[-1,1])b(MAT.red,ex+s*1.55*Math.cos(.5),.92,
+  ez-s*1.55*Math.sin(.5),.5,.08,.42);
+ col(ex,ez,3.4,1.8,1);
+ cy(metal,cx+.4,.32,cz+4.6,.16,.64);
+ b(MAT.amber,cx+.4,.78,cz+4.6,.95,.34,.4);
+ sp(MAT.amber,cx+.95,1.02,cz+4.6,.42);
+ col(cx+.4,cz+4.6,1.2,.7,1.2);
+ for(const[bx,bz,ry]of[[cx-7.6,cz+1,Math.PI/2],[cx+7.6,cz-1,-Math.PI/2]]){
+  ii('bench',bx,.5,bz,2.2,.14,.6,ry);col(bx,bz,.7,2.2,.7)}
+ ii('bin',cx+1.8,.45,z1+.8,.55,.9,.55);
+})();
+
+/* ====================== STATION CAR PARK ====================== */
+feature='carpark';
+(function carPark(){
+ const cx=20,cz=78,w=22,d=16,x1=cx-w/2,x2=cx+w/2,z1=cz-d/2,z2=cz+d/2;
+ b(MAT.asphalt,cx,.04,cz,w,.08,d);
+ /* perimeter kerbs with a 6 m entrance gap on the north side (x 21..27) */
+ b(MAT.kerb,(x1+21)/2,.14,z1,21-x1,.28,.3);
+ b(MAT.kerb,(27+x2)/2,.14,z1,x2-27,.28,.3);
+ b(MAT.kerb,cx,.14,z2,w,.28,.3);
+ b(MAT.kerb,x1,.14,cz,.3,.28,d);b(MAT.kerb,x2,.14,cz,.3,.28,d);
+ /* bay markings: west + east rows (bays 2.5 x 5) and a south row */
+ const bayLine=(x,z,len,vert)=>b(MAT.marking,x,.095,z,
+  vert?.13:len,.025,vert?len:.13);
+ for(let i=0;i<=5;i++){const bz=z1+1.6+i*2.55;
+  bayLine(x1+2.6,bz,5.2,false);bayLine(x2-2.6,bz,5.2,false)}
+ bayLine(x1+5.2,cz,d-2.4,true);bayLine(x2-5.2,cz,d-2.4,true);
+ for(let i=0;i<=5;i++)bayLine(x1+5.6+i*2.55,z2-2.6,5.2,true);
+ bayLine(cx,z2-5.2,w-10,false);
+ /* wheel stops */
+ for(let i=0;i<5;i++){const bz=z1+2.85+i*2.55;
+  b(MAT.concrete,x1+.75,.12,bz,.28,.24,1.5);
+  b(MAT.concrete,x2-.75,.12,bz,.28,.24,1.5)}
+ /* disabled bay (blue) + EV bay (green) near the entrance */
+ b(MAT.canopyBlue,x2-2.6,.085,z1+2.85,5,.03,2.4);
+ b(MAT.marking,x2-2.6,.11,z1+2.85,.16,.03,1.5);
+ b(MAT.marking,x2-2.6,.11,z1+2.35,.85,.03,.16);
+ b(MAT.canopyGreen,x1+2.6,.085,z1+2.85,5,.03,2.4);
+ sign('EV','#1e6b3a','#ffffff',x1+.35,1.15,z1+2.85,.95,.5,Math.PI/2);
+ cy(MAT.dark,x1+.35,.55,z1+2.85,.09,1.1);
+ /* ticket machine, entrance sign, raised barrier arm, lamp */
+ b(MAT.dark,26.6,.8,71.6,.62,1.6,.5);col(26.6,71.6,.62,.5,1.6);
+ b(MAT.glassDay,26.6,1.28,71.32,.42,.5,.05);
+ b(MAT.amber,26.6,.82,71.32,.3,.1,.05);
+ cy(MAT.dark,27.6,1.5,70.7,.1,3);
+ sign('STATION CAR PARK','#1d2b3a','#ffffff',27.6,2.9,70.7,4.4,.72,Math.PI);
+ b(MAT.red,21.4,.55,70.7,.55,1.1,.55);col(21.4,70.7,.55,.55,1.1);
+ b(MAT.white,23.4,1.75,70.7,4.6,.14,.14,false,0,0,.5);
+ for(let i=0;i<3;i++)b(MAT.red,22.5+i*1.25,1.32+i*.62,70.7,.62,.16,.16,
+  false,0,0,.5);
+ cy(MAT.dark,cx,2.5,cz,.14,5);ii('lampHead',cx,5.05,cz,.34,.22,.34);
+ ii('pool',cx,0,cz,1,1,1);
+ /* drainage channel + a couple of cones by a faded bay */
+ b(MAT.dark,cx,.09,z1+.85,w-2,.03,.4);
+ for(const[px,pz]of[[14.5,83.5],[17,83.5]]){
+  count();SI(new THREE.ConeGeometry(.5,1,10),coneOrange,px,.38,pz,.62,.76,.62,false);
+  b(coneOrange,px,.04,pz,.62,.07,.62);b(MAT.white,px,.42,pz,.4,.14,.4)}
+})();
+
+/* ===================== LOADING-YARD PROPS ===================== */
+feature='loadingYard';
+(function loadingYard(){
+ const palletStack=(x,z,ry=0,levels=3)=>{
+  for(let l=0;l<levels;l++){const y=.14+l*.52;
+   for(let s=-1;s<=1;s++)b(pallet,x+s*.42*Math.cos(ry),y,
+    z-s*.42*Math.sin(ry),.24,.12,1.25,false,0,ry,0);
+   b(wrap,x,y+.3,z,1.15,.42,1.15,false,0,ry,0)}
+  col(x,z,1.3,1.3,levels*.52)};
+ const barrels=(x,z,n=3)=>{for(let i=0;i<n;i++){
+   const bx=x+(i%2)*.72,bz=z+Math.floor(i/2)*.72;
+   cy(i%2?MAT.canopyBlue:MAT.dark,bx,.46,bz,.62,.92);
+   cy(metal,bx,.93,bz,.58,.05)}
+  col(x+.36,z+.36,1.5,1.5,1)};
+ const rollCage=(x,z,ry=0)=>{
+  b(metal,x,.16,z,1.1,.08,.8,false,0,ry,0);
+  for(const px of[-.52,.52])for(const pz of[-.37,.37])
+   cy(metal,x+px*Math.cos(ry)-pz*Math.sin(ry),.95,
+      z-px*Math.sin(ry)-pz*Math.cos(ry),.06,1.6);
+  for(const yy of[.7,1.25,1.72]){
+   b(metal,x,yy,z-.38,1.1,.05,.05,false,0,ry,0);
+   b(metal,x,yy,z+.38,1.1,.05,.05,false,0,ry,0)}
+  b(MAT.crate,x,.62,z,.92,.8,.62,false,0,ry,0);col(x,z,1.2,.95,1.8)};
+ const skip=(x,z,ry=0)=>{
+  b(MAT.canopyGreen,x,.55,z,3.4,1.1,1.9,false,0,ry,0);
+  b(MAT.dark,x,1.13,z,3.1,.08,1.6,false,0,ry,0);
+  for(let i=0;i<5;i++)b(wpick([MAT.crate,pallet,wrap]),
+   x-1.2+wr()*2.4,1.22,z-.55+wr()*1.1,.55,.3,.5,false,wr()*.5,wr()*3,0);
+  col(x,z,3.5,2,1.3)};
+ palletStack(-24,40.6,.12,3);palletStack(-22.4,40.7,-.08,2);
+ barrels(-6.5,40.8,4);rollCage(-3.8,40.7,.2);
+ palletStack(6.2,40.6,0,4);rollCage(9.4,40.7,-.15);barrels(21.5,40.8,3);
+ skip(-38.5,40.9,.06);palletStack(37.5,40.6,.1,3);barrels(40.2,40.8,2);
+ /* traffic cones marking a reversing lane */
+ for(let i=0;i<5;i++){const px=-12+i*6,pz=38.6;
+  count();SI(new THREE.ConeGeometry(.5,1,10),coneOrange,px,.38,pz,.62,.76,.62,false);
+  b(coneOrange,px,.04,pz,.62,.07,.62);b(MAT.white,px,.42,pz,.4,.14,.4)}
+ /* parked forklift (static prop) outside Tweedale Units */
+ const fx=15.8,fz=40.9;
+ b(MAT.amber,fx,.62,fz,1.15,.85,2.3);
+ b(MAT.dark,fx,1.02,fz-.95,1.05,.5,.5);       // counterweight
+ for(const px of[-.5,.5])for(const pz of[-.75,.55])
+  cy(MAT.dark,fx+px,1.62,fz+pz,.08,1.55);
+ b(MAT.dark,fx,2.44,fz-.1,1.15,.09,1.65);        // overhead guard
+ b(MAT.black,fx,1.18,fz-.25,.62,.5,.55);              // seat
+ for(const px of[-.52,.52])b(metal,fx+px,1.55,fz+1.28,.11,3.1,.11);
+ b(metal,fx,2.95,fz+1.28,1.15,.12,.1);
+ b(metal,fx,.72,fz+1.34,.95,.72,.07);                 // carriage
+ for(const px of[-.3,.3])b(metal,fx+px,.09,fz+2.05,.13,.06,1.45);
+ for(const px of[-.58,.58])for(const pz of[-.78,.78])
+  cy(MAT.black,fx+px,.34,fz+pz,.68,.24,false,0,0,Math.PI/2);
+ col(fx,fz+.4,1.35,3.4,2.6);
+ /* yard signs */
+ sign('LOADING ONLY','#c9a94e','#1c1c1c',-16,2.2,42.9,4.2,.66,Math.PI);
+ sign('KEEP CLEAR','#a63a34','#ffffff',14,2.2,42.9,3.6,.66,Math.PI);
+})();
+
+/* ====================== GRAFFITI MURALS ====================== */
+feature='murals';
+function muralTex(kind){const c=document.createElement('canvas');
+ c.width=512;c.height=256;const g=c.getContext('2d');
+ const R=(()=>{let s=kind*7919+13;return()=>{s=(s*1664525+1013904223)>>>0;
+  return s/4294967296}})();
+ if(kind===0){ /* skyline + sun + ROCHDALE */
+  const grad=g.createLinearGradient(0,0,0,256);
+  grad.addColorStop(0,'#274b63');grad.addColorStop(.65,'#c96a4a');
+  grad.addColorStop(1,'#e3a34e');g.fillStyle=grad;g.fillRect(0,0,512,256);
+  g.fillStyle='#f2d06b';g.beginPath();g.arc(392,72,42,0,7);g.fill();
+  g.fillStyle='#1d2733';
+  let x=0;while(x<512){const w=34+R()*54,h=58+R()*96;
+   g.fillRect(x,256-h,w,h);
+   g.beginPath();g.moveTo(x-3,256-h);g.lineTo(x+w/2,256-h-24-R()*20);
+   g.lineTo(x+w+3,256-h);g.fill();
+   g.fillStyle='#ffd98a';
+   for(let i=0;i<7;i++)if(R()<.7)g.fillRect(x+6+R()*(w-14),
+    256-h+12+R()*(h-30),6,8);
+   g.fillStyle='#1d2733';x+=w+4}
+  g.font='900 58px Arial';g.textAlign='center';
+  g.lineWidth=10;g.strokeStyle='#141c26';g.strokeText('ROCHDALE',256,86);
+  g.fillStyle='#f2f0e6';g.fillText('ROCHDALE',256,86);
+ }else if(kind===1){ /* big rose */
+  g.fillStyle='#20303c';g.fillRect(0,0,512,256);
+  for(let i=0;i<260;i++){g.fillStyle=`rgba(255,255,255,${R()*.14})`;
+   g.fillRect(R()*512,R()*256,2,2)}
+  g.strokeStyle='#3d6e4a';g.lineWidth=9;g.beginPath();
+  g.moveTo(256,248);g.quadraticCurveTo(238,180,256,138);g.stroke();
+  g.fillStyle='#3d6e4a';g.beginPath();g.ellipse(216,196,42,17,-.6,0,7);g.fill();
+  g.beginPath();g.ellipse(298,208,42,17,.6,0,7);g.fill();
+  for(let ring=0;ring<3;ring++)for(let i=0;i<8-ring;i++){
+   const a=i/(8-ring)*Math.PI*2+ring*.5,r=58-ring*17;
+   g.fillStyle=['#a63a34','#c24a42','#d96a5e'][ring];
+   g.beginPath();g.ellipse(256+Math.cos(a)*r*.62,92+Math.sin(a)*r*.52,
+    34-ring*7,24-ring*5,a,0,7);g.fill()}
+  g.fillStyle='#e8b34e';g.beginPath();g.arc(256,92,15,0,7);g.fill();
+  g.font='800 34px Arial';g.textAlign='center';g.fillStyle='#e8e4d8';
+  g.fillText('NORTHERN SOUL',256,240);
+ }else if(kind===2){ /* river waves + Deeplish */
+  g.fillStyle='#17303e';g.fillRect(0,0,512,256);
+  const cols=['#2a6b9e','#3a8ab5','#7ac2d9','#d5f36a'];
+  cols.forEach((colr,k)=>{g.strokeStyle=colr;g.lineWidth=15-k*2;
+   g.beginPath();for(let x=0;x<=512;x+=8){
+    const y=118+k*30+Math.sin(x/52+k*1.4)*17;
+    x===0?g.moveTo(x,y):g.lineTo(x,y)}g.stroke()});
+  g.fillStyle='#f2f0e6';g.beginPath();g.arc(74,52,27,0,7);g.fill();
+  g.fillStyle='#17303e';g.beginPath();g.arc(90,44,23,0,7);g.fill();
+  g.font='900 62px Arial';g.textAlign='center';
+  g.lineWidth=10;g.strokeStyle='#0e1e28';g.strokeText('DEEPLISH',276,78);
+  g.fillStyle='#d5f36a';g.fillText('DEEPLISH',276,78);
+ }else{ /* geometric arches */
+  g.fillStyle='#e8e0cc';g.fillRect(0,0,512,256);
+  const cols=['#a63a34','#274b63','#c9a94e','#3a6b5c','#7a4a6e'];
+  for(let i=0;i<6;i++){g.fillStyle=cols[i%cols.length];
+   const x=26+i*80;g.beginPath();g.moveTo(x,256);g.lineTo(x,110);
+   g.arc(x+32,110,32,Math.PI,0);g.lineTo(x+64,256);g.fill();
+   g.fillStyle='#e8e0cc';g.beginPath();g.moveTo(x+14,256);g.lineTo(x+14,124);
+   g.arc(x+32,124,18,Math.PI,0);g.lineTo(x+50,256);g.fill()}
+  g.fillStyle='#1d2733';g.font='800 30px Arial';g.textAlign='center';
+  g.fillText('MILKSTONE · TWEEDALE · MOSS ST',256,42);
+ }
+ /* weathering streaks */
+ for(let i=0;i<46;i++){g.fillStyle=`rgba(20,20,20,${.04+R()*.1})`;
+  g.fillRect(R()*512,R()*120,2+R()*4,60+R()*150)}
+ const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;
+ t.anisotropy=4;return t}
+(function murals(){
+ const add=(kind,x,y,z,w,h,ry)=>plane(
+  new THREE.MeshBasicMaterial({map:muralTex(kind)}),x,y,z,w,h,ry);
+ add(0,-47,3.1,-5.92,12,5,0);                 // flats south wall, Dane St
+ add(1,-38.92,2.7,50,10,4.2,Math.PI/2);       // Deeplish Motors east wall
+ add(2,38.6,2.5,84.42,9.5,2.7,Math.PI);       // station bridge north face
+ add(3,-37.52,2.9,12,5.4,4.6,Math.PI/2);      // terrace gable, alley mouth
+})();
+
+/* ===================== HANGING BASKETS ===================== */
+feature='baskets';
+(function baskets(){
+ const basket=(x,z,dirZ)=>{
+  cy(MAT.dark,x,3.28,z-dirZ*.42,.055,.95,false,Math.PI/2,0,0); // bracket
+  cy(MAT.dark,x,3.02,z,.03,.55);                              // chain
+  cy(MAT.dark,x,2.68,z,.78,.42);                         // basket
+  ic(MAT.leaf2,x,3.02,z,.46,true);ic(MAT.hedge,x+.3,2.88,z+.18,.32,true);
+  ic(MAT.leaf,x-.3,2.9,z-.15,.3,true);
+  for(let i=0;i<6;i++){const a=wr()*Math.PI*2;
+   sp(wpick([flowerPink,flowerYellow,flowerPurple]),
+    x+Math.cos(a)*.4,2.98+wr()*.22,z+Math.sin(a)*.4,.17)}};
+ /* north parade front (faces south) + south parade front (faces north) */
+ for(const x of[-22,-16,-10,10.5,17.5,24.5])basket(x,-7.35,1);
+ for(const x of[-17,-11,10.5,17.5,23,28.5])basket(x,7.35,-1);
+ /* bridge-approach lamp baskets */
+ for(const[x,z]of[[-8.4,-8.4],[8.4,-8.4],[-8.4,40.4],[8.4,40.4]])
+  basket(x,z,z<0?1:-1);
+})();
+
+/* ==================== ALLEY WHEELIE BINS ==================== */
+feature='bins';
+(function wheelieBins(){
+ const binMats=[binGreen,binBrown,binGrey];
+ const wheelie=(x,z,ry,tipped=false)=>{
+  const mat=wpick(binMats);
+  if(tipped){b(mat,x,.34,z,.58,.62,1.05,false,Math.PI/2.15,ry,0);
+   b(mat,x,.62,z-.5,.6,.09,.66,false,.4,ry,0);col(x,z,.8,1.2,.8);return}
+  b(mat,x,.55,z,.58,1.1,.66,false,0,ry,0);
+  b(mat,x,1.14,z-.03,.62,.09,.72,false,-.06,ry,0);       // lid
+  b(MAT.dark,x,1.02,z-.38,.44,.07,.07,false,0,ry,0);     // handle
+  for(const s of[-.19,.19])cy(MAT.black,
+   x+s*Math.cos(ry),.14,z+.34-s*Math.sin(ry),.28,.09,false,0,0,Math.PI/2);
+  col(x,z,.68,.76,1.2)};
+ /* back alleys between the z=12 / z=24 terrace rows (west + east) */
+ for(const baseX of[-56,40])for(let i=0;i<8;i++){
+  if(i===3)continue; // walking gap through the alley
+  wheelie(baseX+i*2.15+(wr()-.5)*.4,18+(wr()-.5)*.25,
+   (wr()-.5)*.5,i===6&&baseX<0)}
+ /* a few by the parade service yards + market edge */
+ wheelie(19.5,-19.2,.15);wheelie(20.4,-19.1,-.1);wheelie(-4.5,19.4,.3);
+ wheelie(30.6,14.8,-.2);wheelie(-30.6,-14.8,.25,true);
+ /* cardboard + black bags beside two bins */
+ for(const[bx,bz]of[[-51.6,18.5],[45.2,17.5]]){
+  b(pallet,bx,.3,bz,.8,.6,.6,false,0,wr()*.6,0);
+  sp(MAT.black,bx+.75,.34,bz+.15,.68);sp(MAT.black,bx+1.25,.28,bz-.2,.56);
+  col(bx+.5,bz,1.7,.9,.8)}
+})();
+
+/* ================== RIVERSIDE TOWPATH + BOATS ================== */
+feature='towpath';
+(function towpath(){
+ /* gravel towpath on the east bank, broken for bridges + market */
+ for(const[za,zb]of[[-92,-9],[9,14],[41,92]]){
+  const len=zb-za,cz=(za+zb)/2;
+  b(gravel,7,.055,cz,2.5,.11,len);
+  b(MAT.stone,5.78,.16,cz,.34,.32,len);          // stone water edge
+  b(MAT.hedge,8.42,.3,cz,.3,.6,len);             // low hedge, land side
+ }
+ /* mooring bollards + benches facing the water */
+ for(let z=-84;z<=88;z+=16){if(Math.abs(z)<10||Math.abs(z-32)<10)continue;
+  cy(MAT.dark,6.15,.32,z,.24,.64);cy(MAT.white,6.15,.68,z,.27,.1)}
+ for(const bz of[-60,-24,18,56,80]){
+  ii('bench',7.7,.5,bz,2.2,.14,.6,Math.PI/2);col(7.7,bz,.7,2.2,.7)}
+ /* mileposts + interpretation board + bike hoops */
+ for(const mz of[-36,44]){b(MAT.white,8.1,.65,mz,.34,1.3,.34);
+  sign(mz<0?'ROCHDALE ½':'STATION ¼','#1d3a4a','#ffffff',8.1,1.05,mz-.19,
+   1.5,.42,Math.PI);col(8.1,mz,.4,.4,1.3)}
+ b(MAT.stallWood,8.15,1.05,-16,.12,1.15,1.9);
+ sign('RIVER ROCH TOWPATH','#2e4a3a','#eaffea',8.07,1.35,-16,1.7,.5,
+  -Math.PI/2);
+ col(8.15,-16,.3,2,1.6);
+ for(let i=0;i<3;i++){const hz=46.5+i*1.1;
+  cy(metal,8.15,.42,hz-.35,.07,.84);cy(metal,8.15,.42,hz+.35,.07,.84);
+  cy(metal,8.15,.86,hz,.07,.77,false,Math.PI/2,0,0)}
+ /* stone steps down to a mooring stage (visual; bank collider stays) */
+ for(let i=0;i<3;i++)b(MAT.stone,5.55-i*.28,.34-i*.17,-30,.62,.16,2.2);
+ b(MAT.stallWood,4.35,.18,-30,1.7,.14,3.4);
+ for(const pz of[-31.4,-28.6])cy(MAT.trunk,3.7,.1,pz,.18,.9,true);
+ /* narrowboats moored against each bank */
+ const narrowboat=(x,z,mat,flip)=>{
+  b(MAT.black,x,.34,z,2.25,.68,11.5);                    // hull
+  b(mat,x,.78,z,2.3,.24,11.6,true);                           // gunwale stripe
+  b(MAT.black,x,.62,z+flip*6.35,1.5,.55,1.6,false,0,flip*.0,0);// swim/bow block
+  b(mat,x,1.5,z-flip*.7,1.95,1.25,7.2,true);                  // cabin
+  b(MAT.white,x,2.2,z-flip*.7,2.05,.16,7.5);             // roof
+  for(let i=0;i<4;i++)ii(i%2?'lit':'win',x+(x>0?-1.0:1.0),1.62,
+   z-flip*.7-2.6+i*1.7,.06,.62,.85);
+  b(MAT.stallWood,x,1.05,z+flip*4.35,1.7,.5,1.5);             // stern deck
+  cy(MAT.dark,x+.45,2.62,z-flip*2.6,.17,.72);                 // stove chimney
+  b(MAT.stallWood,x,2.42,z+flip*1.6,1.5,.3,1.9);              // roof box
+  for(let i=0;i<5;i++)sp(wpick([flowerPink,flowerYellow]),
+   x-.6+i*.3,2.68,z+flip*1.6,.2);
+  cy(MAT.dark,x,1.15,z-flip*4.9,.09,1.1,false,.5*flip,0,0);   // tiller
+  /* mooring ropes to the bank bollards */
+  for(const rz of[-4.6,4.6])b(MAT.white,(x+(x>0?6.15:-6.15))/2,.55,z+rz,
+   Math.abs(6.15-Math.abs(x)),.045,.045,false,0,rz>0?.18:-.18,0);
+  col(x,z,2.4,12.6,2.3)};
+ narrowboat(2.75,-48,boatRed,1);
+ narrowboat(-2.75,54,boatBlue,-1);
+ sign('RIVERSIDE TOWPATH','#2e4a3a','#eaffea',8.5,2.1,8.2,3.6,.62,
+  -Math.PI/2);
+ cy(MAT.dark,8.5,1.05,8.2,.09,2.1);
+})();
+
+return{roundabout:RB,roundaboutPoint,roundaboutArc,stats,
+ sites:{semis:[-48,78],playground:[-16,78],carPark:[20,78],
+  loadingYard:[0,41],towpathX:7}};
+})();
+if(typeof window!=='undefined')window.__ATR_WORLD_V08=WORLD_V08;
+
 buildStatic();buildInstanced();
 /* AFTER THE REIGN v0.6 — graphics upgrade lane (paste-ready, publish nothing here)
  *
@@ -6557,7 +7573,7 @@ function animPerson(p,dt,moveSpeed){p.phase+=dt*(2+moveSpeed*2.1);
  p.legL.rotation.x=s*sw;p.legR.rotation.x=-s*sw;
  p.armL.rotation.x=-s*sw*.8;p.armR.rotation.x=s*sw*.8;
  p.g.position.y=Math.abs(Math.cos(p.phase))*.045*clamp(moveSpeed/3,0,1);
- if(p.model&&p.bones&&typeof poseCast==='function'){poseCast(p.model,p.phase,moveSpeed,{time:performance.now()/1000})}
+ if(p.model&&p.bones&&typeof poseCast==='function'){if(typeof updateAnim==='function')updateAnim(p,1/60,{speed:moveSpeed,heading:p.heading,...(p.animInput||{})});else poseCast(p.model,p.phase,moveSpeed,{time:performance.now()/1000})}
  if(false&&p.model&&p.bones){const B=p.bones,sw2=clamp(moveSpeed/3,0,1);
   const set=(b,x)=>{if(b)b.rotation.x=b.userData.rx+x};
   set(B.L_Thigh,s*sw);set(B.R_Thigh,-s*sw);
@@ -9027,6 +10043,416 @@ window.__ATR_TRAFFIC={
  pullout:()=>t7StartPullout(true),
  horn:()=>{const c=cars.find(t7Live);if(c)t7Horn(c);return!!c}};
 
+/* ================================================================
+   AFTER THE REIGN v0.8 — TRAFFIC LIGHTS
+   Signalised junctions at:
+     A) Bridge 1 / Milkstone Road   (32, 0)   — bridge road z=0 × Milkstone x=32
+     B) Moss Street / Dane Street   (-32, 32) — Moss St z=32 × Dane St x=-32
+   (B is the Newbold-side Moss St junction on the inner traffic loop;
+    move TL_JUNCTIONS[1].cx/cz to (32,32) if the Milkstone/Moss corner
+    is wanted instead — approaches, poles and stop lines regenerate.)
+
+   UK sequence per junction, axes alternate:
+     NS green → NS amber → all-red → EW red+amber → EW green →
+     EW amber → all-red → NS red+amber → NS green …
+   Junction B runs half a cycle out of phase with A.
+   Pedestrian green man runs parallel to the traffic flow it walks
+   beside (crossing Milkstone/Dane on EW green, crossing the bridge
+   road/Moss St on NS green), flashing green man in the all-red
+   clearance. NPCs wait at the kerb on red man and hurry to clear
+   if already in the junction box.
+
+   INTEGRATION (3 edits, no template/save change):
+   1. Paste this whole block in dev/atr.js AFTER traffic-v07.js
+      (suggested marker /*__TRAFFICLIGHTS__*\/ right after the
+      existing /*__TRAFFIC__*\/ marker). It wraps updateCars /
+      updateBus, so it must be the OUTERMOST wrapper: its cruise
+      caps compose with traffic-v07's yielding/crossing caps via
+      min(), and original cruise values are restored after the call.
+      Needs globals: THREE, scene, cars, npcs, bus, player, driving,
+      box, M, MAT, BOX, CYL, collide, clamp, angLerp.
+   2. build.py: add a marker tuple mapping the TRAFFICLIGHTS
+      marker above to "trafficlights-v08.js" in the marker list.
+   3. In loop(), after updateRoutines(dt); (or updateNPCs) add:
+          if(typeof updateTrafficLights==='function')updateTrafficLights(dt);
+      That drives NPC kerb-hold + signal visuals. The cycle clock
+      itself advances inside the updateCars wrapper, so cars stop
+      correctly even if edit 3 is missed — but NPCs won't respect
+      the lights without it.
+
+   How stopping works: same trick as traffic-v07 — for one wrapped
+   updateCars() call, an approaching car's c.cruise is capped to a
+   value that decays to 0 at the stop line, then restored. Cars
+   already past the line / in the box are never capped (they clear
+   the junction), amber only stops cars that can stop safely, and
+   a police car on a shout (stars > 0 / pursuit cruise) slows to a
+   crawl instead of stopping. The bus gets the same cap via a
+   speed clamp around updateBus(). The player's own driving is
+   never capped. Stopped-at-red cars get c.t7.reason='red-light'
+   after the inner call so traffic-v07 doesn't horn/hazard at them.
+
+   Cost: ~24 draw calls (instanced poles/heads/boxes/markings;
+   lenses grouped per junction+axis so aspect changes are material
+   colour swaps), 8 pole colliders, no new lights, no save change.
+
+   Known limits (honest):
+   - Parallel green man means turning traffic can cross a live
+     pedestrian phase; base car braking for NPCs ahead covers it.
+   - NPC hold uses n.pause (routines/base semantics); an NPC whose
+     route merely clips a corner corridor heading at the centre may
+     pause for a phase — reads as waiting to cross.
+   - No right-turn filter arrows, no detector loops: fixed-time
+     cycle, which suits the traffic volume.
+
+   QA: window.__ATR_LIGHTS.state() / .setPhase(i,name) /
+       .advance(seconds) / .capFor(car)
+   ================================================================ */
+(function(){
+'use strict';
+
+/* ---------- tunables ---------- */
+const TL={
+ green:11,          // s of green per axis
+ amber:2.2,         // s amber (stop unless too close)
+ allRed:1.4,        // s all-red clearance (flashing green man)
+ redAmber:1.2,      // s red+amber before green (still stop, UK)
+ approachRange:28,  // m before the stop line caps start to bite
+ stopGap:2.4,       // stop line this far back from the cross road edge
+ capSlope:.62,      // cruise cap per metre before the line
+ laneOffset:2.9,    // UK left-lane centre offset from road centreline
+ corridor:5.4,      // lateral tolerance for "approaching this junction"
+ policeCrawl:3.2,   // m/s cap for police on a shout at a red
+};
+/* phase table: [name, seconds, EW aspect, NS aspect]
+   aspect: 'G' green, 'A' amber, 'R' red, 'RA' red+amber */
+const TL_PHASES=[
+ ['NS_GREEN',   TL.green,    'R',  'G' ],
+ ['NS_AMBER',   TL.amber,    'R',  'A' ],
+ ['ALL_RED_EW', TL.allRed,   'R',  'R' ],
+ ['EW_REDAMBER',TL.redAmber, 'RA', 'R' ],
+ ['EW_GREEN',   TL.green,    'G',  'R' ],
+ ['EW_AMBER',   TL.amber,    'A',  'R' ],
+ ['ALL_RED_NS', TL.allRed,   'R',  'R' ],
+ ['NS_REDAMBER',TL.redAmber, 'R',  'RA'],
+];
+const TL_CYCLE=TL_PHASES.reduce((s,p)=>s+p[1],0);
+
+/* ewHalf/nsHalf = half width of the EW / NS road at that junction
+   (z=0 bridge road is 12 wide, everything else 10). */
+const TL_JUNCTIONS=[
+ {id:'bridge1-milkstone',name:'Bridge 1 / Milkstone Road',
+  cx:32,cz:0,ewHalf:6,nsHalf:5,offset:0},
+ {id:'moss-dane',name:'Moss Street / Dane Street',
+  cx:-32,cz:32,ewHalf:5,nsHalf:5,offset:TL_CYCLE/2},
+];
+/* one approach per direction; dir = travel direction, axis = road axis.
+   Pole sits nearside-left before the stop line, head facing the
+   approaching driver. A-northbound pole is overridden onto the
+   corner pavement — the geometric spot is inside the bakery. */
+function tlApproaches(j){
+ const L=TL.laneOffset;
+ return [
+  {axis:'EW',dir:[1,0], lane:[j.cx-(j.nsHalf+TL.stopGap),j.cz-L],
+   pole:[j.cx-(j.nsHalf+2.6),j.cz-(j.ewHalf+1.1)],face:[-1,0]},
+  {axis:'EW',dir:[-1,0],lane:[j.cx+(j.nsHalf+TL.stopGap),j.cz+L],
+   pole:[j.cx+(j.nsHalf+2.6),j.cz+(j.ewHalf+1.1)],face:[1,0]},
+  {axis:'NS',dir:[0,1], lane:[j.cx+L,j.cz-(j.ewHalf+TL.stopGap)],
+   pole:[j.cx+(j.nsHalf+1.1),j.cz-(j.ewHalf+2.6)],face:[0,-1]},
+  {axis:'NS',dir:[0,-1],lane:[j.cx-L,j.cz+(j.ewHalf+TL.stopGap)],
+   pole:j.id==='bridge1-milkstone'?[26.2,7.0]
+        :[j.cx-(j.nsHalf+1.1),j.cz+(j.ewHalf+2.6)],face:[0,1]},
+ ];
+}
+for(const j of TL_JUNCTIONS)j.approaches=tlApproaches(j);
+
+const tl={time:0,lastVisual:''};
+function tlPhaseAt(j,t){
+ let u=((t+j.offset)%TL_CYCLE+TL_CYCLE)%TL_CYCLE;
+ for(const p of TL_PHASES){if(u<p[1])return{name:p[0],ew:p[2],ns:p[3],left:p[1]-u};u-=p[1]}
+ const p=TL_PHASES[0];return{name:p[0],ew:p[2],ns:p[3],left:p[1]};
+}
+function tlAspect(j,axis){const p=tlPhaseAt(j,tl.time);
+ return axis==='EW'?p.ew:p.ns}
+/* pedestrian state for walking along `axis` (crossing the other road):
+   green beside parallel green traffic, flashing in all-red, else red */
+function tlPedState(j,axis){
+ const p=tlPhaseAt(j,tl.time);
+ if(p.name.startsWith('ALL_RED'))return'flash';
+ return(axis==='EW'?p.ew:p.ns)==='G'?'green':'red';
+}
+
+/* ---------- signal furniture (instanced) ---------- */
+const TL_COL={pole:0x3d444a,head:0x14171a,pedBox:0x1c2024,button:0xd8b13a,
+ tactile:0xb09a72,marking:0xe8e6da};
+const TL_LENS={ // [bright, dim]
+ R:[0xff2d1e,0x3d0f0b],A:[0xffa028,0x3d2708],G:[0x2ee66b,0x0b3319]};
+function tlManTexture(color,walking){
+ const c=document.createElement('canvas');c.width=64;c.height=96;
+ const g=c.getContext('2d');
+ g.fillStyle='#0a0c0d';g.fillRect(0,0,64,96);
+ g.strokeStyle=color;g.fillStyle=color;g.lineWidth=7;g.lineCap='round';
+ g.beginPath();g.arc(32,16,8,0,Math.PI*2);g.fill();          // head
+ g.beginPath();g.moveTo(32,26);g.lineTo(32,54);g.stroke();   // torso
+ if(walking){ // stride pose
+  g.beginPath();g.moveTo(32,32);g.lineTo(18,48);g.stroke();
+  g.beginPath();g.moveTo(32,32);g.lineTo(46,44);g.stroke();
+  g.beginPath();g.moveTo(32,54);g.lineTo(18,74);g.lineTo(16,90);g.stroke();
+  g.beginPath();g.moveTo(32,54);g.lineTo(44,70);g.lineTo(52,86);g.stroke();
+ }else{       // standing pose
+  g.beginPath();g.moveTo(32,32);g.lineTo(22,52);g.stroke();
+  g.beginPath();g.moveTo(32,32);g.lineTo(42,52);g.stroke();
+  g.beginPath();g.moveTo(32,54);g.lineTo(26,90);g.stroke();
+  g.beginPath();g.moveTo(32,54);g.lineTo(38,90);g.stroke();
+ }
+ const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;return t;
+}
+const tlLensMats={};   // key junctionId|axis|aspect -> material
+const tlPedMats={};    // key junctionId|axis -> material (map swaps)
+let tlTexRed=null,tlTexGreen=null;
+function tlBuild(){
+ tlTexRed=tlManTexture('#ff3b2d',false);
+ tlTexGreen=tlManTexture('#2ee66b',true);
+ const dummy=new THREE.Object3D();
+ const instanced=(geo,mat,items,shadow)=>{
+  if(!items.length)return;
+  const im=new THREE.InstancedMesh(geo,mat,items.length);
+  items.forEach((t,i)=>{dummy.position.set(t[0],t[1],t[2]);
+   dummy.scale.set(t[3],t[4],t[5]);dummy.rotation.set(0,t[6]||0,0);
+   dummy.updateMatrix();im.setMatrixAt(i,dummy.matrix)});
+  im.instanceMatrix.needsUpdate=true;im.castShadow=!!shadow;
+  im.receiveShadow=true;im.frustumCulled=false;scene.add(im)};
+ const poles=[],bases=[],heads=[],pedBoxes=[],buttons=[],
+       stopLines=[],tactiles=[],studs=[];
+ const lensItems={};  // key -> transforms
+ const pedItems={};
+ for(const j of TL_JUNCTIONS){
+  for(const ap of j.approaches){
+   const[px,pz]=ap.pole,ry=Math.atan2(ap.face[0],ap.face[1]);
+   const fx=ap.face[0],fz=ap.face[1];
+   poles.push([px,1.7,pz,.15,3.4,.15,0]);
+   bases.push([px,.22,pz,.42,.44,.42,0]);
+   heads.push([px,2.72,pz,.48,1.16,.3,ry]);
+   pedBoxes.push([px+fx*.1,1.52,pz+fz*.1,.36,.52,.2,ry]);
+   buttons.push([px+fx*.14,1.02,pz+fz*.14,.16,.22,.08,ry]);
+   /* lenses: red top, amber mid, green bottom, proud of the head */
+   const aspects=['R','A','G'];
+   aspects.forEach((asp,i)=>{
+    const key=j.id+'|'+ap.axis+'|'+asp;
+    (lensItems[key]=lensItems[key]||[]).push(
+     [px+fx*.17,3.06-i*.34,pz+fz*.17,.3,.3,1,ry])});
+   /* ped man faces the same way as the head (readable to drivers
+      and to peds waiting at the corner); double-sided below */
+   const pk=j.id+'|'+ap.axis;
+   (pedItems[pk]=pedItems[pk]||[]).push(
+    [px+fx*.215,1.52,pz+fz*.215,.27,.42,1,ry]);
+   collide(px,pz,.45,.45,3.4);
+   /* stop line across the approach lane + tactile paving at kerb */
+   const ew=ap.axis==='EW';
+   stopLines.push([ap.lane[0],.045,ap.lane[1],
+    ew?.42:4.6,.03,ew?4.6:.42,0]);
+   tactiles.push([px,.04,pz,.8,.03,.8,0]);
+   /* crossing studs: two dotted rows across the arm, behind the line */
+   for(let s=-2;s<=2;s++){
+    const off=s*1.05;
+    studs.push([ap.lane[0]+(ew?-ap.dir[0]*1.6:off),.045,
+                ap.lane[1]+(ew?off:-ap.dir[1]*1.6),.22,.03,.22,0]);
+   }
+  }
+ }
+ instanced(CYL,M(TL_COL.pole,.55,.35),poles,true);
+ instanced(BOX,M(TL_COL.pole,.7,.2),bases,false);
+ instanced(BOX,M(TL_COL.head,.85),heads,true);
+ instanced(BOX,M(TL_COL.pedBox,.85),pedBoxes,false);
+ instanced(BOX,M(TL_COL.button,.6),buttons,false);
+ instanced(BOX,M(TL_COL.marking,.8),stopLines,false);
+ instanced(BOX,M(TL_COL.tactile,.95),tactiles,false);
+ instanced(BOX,M(TL_COL.marking,.8),studs,false);
+ const lensGeo=new THREE.CircleGeometry(.5,18);
+ for(const key in lensItems){
+  const asp=key.split('|')[2];
+  const mat=new THREE.MeshBasicMaterial({color:TL_LENS[asp][1]});
+  tlLensMats[key]=mat;
+  instanced(lensGeo,mat,lensItems[key],false);
+ }
+ const pedGeo=new THREE.PlaneGeometry(1,1);
+ for(const key in pedItems){
+  const mat=new THREE.MeshBasicMaterial({map:tlTexRed,
+   side:THREE.DoubleSide});
+  tlPedMats[key]=mat;
+  instanced(pedGeo,mat,pedItems[key],false);
+ }
+ tlRefreshVisuals(true);
+}
+function tlRefreshVisuals(force){
+ const blink=(tl.time*1.6)%1<.55; // flashing green man cadence
+ const sig=TL_JUNCTIONS.map(j=>tlPhaseAt(j,tl.time).name).join('|')
+   +(blink?'|b1':'|b0');
+ if(!force&&sig===tl.lastVisual)return;
+ tl.lastVisual=sig;
+ for(const j of TL_JUNCTIONS){
+  const p=tlPhaseAt(j,tl.time);
+  for(const axis of['EW','NS']){
+   const aspect=axis==='EW'?p.ew:p.ns;
+   for(const asp of['R','A','G']){
+    const mat=tlLensMats[j.id+'|'+axis+'|'+asp];if(!mat)continue;
+    const lit=aspect===asp||(aspect==='RA'&&(asp==='R'||asp==='A'));
+    mat.color.setHex(TL_LENS[asp][lit?0:1]);
+   }
+   const ped=tlPedMats[j.id+'|'+axis];if(!ped)continue;
+   const state=tlPedState(j,axis);
+   const tex=(state==='green'||(state==='flash'&&blink))
+     ?tlTexGreen:tlTexRed;
+   if(ped.map!==tex){ped.map=tex;ped.needsUpdate=true}
+  }
+ }
+}
+
+/* ---------- car / bus stopping ---------- */
+function tlEmergency(c){
+ if(window.__ATR_COMBAT&&window.__ATR_COMBAT.state){
+  try{if(window.__ATR_COMBAT.state().stars>0)return true}catch(e){}}
+ return c.cruise>10.5||c.speed>11;
+}
+/* cruise cap for a vehicle at (x,z) heading `heading` doing `speed`;
+   Infinity = no restriction. Shared by traffic cars and the bus. */
+function tlCap(x,z,heading,speed,emergency){
+ const fx=Math.sin(heading),fz=Math.cos(heading);
+ const axis=Math.abs(fx)>=Math.abs(fz)?'EW':'NS';
+ let cap=Infinity;
+ for(const j of TL_JUNCTIONS){
+  let distToStop,lateral;
+  if(axis==='EW'){
+   lateral=Math.abs(z-j.cz);
+   const dir=fx>0?1:-1;
+   distToStop=(j.cx-x)*dir-(j.nsHalf+TL.stopGap);
+  }else{
+   lateral=Math.abs(x-j.cx);
+   const dir=fz>0?1:-1;
+   distToStop=(j.cz-z)*dir-(j.ewHalf+TL.stopGap);
+  }
+  if(lateral>TL.corridor)continue;
+  if(distToStop<-1||distToStop>TL.approachRange)continue; // in box / far
+  const aspect=tlAspect(j,axis);
+  if(aspect==='G')continue;
+  if(aspect==='A'&&distToStop<speed*.85+1.5)continue; // can't stop safely
+  let c=distToStop<.9?0:clamp((distToStop-.6)*TL.capSlope,0,99);
+  if(emergency)c=Math.max(c,TL.policeCrawl);
+  if(c<cap)cap=c;
+ }
+ return cap;
+}
+function tlLive(c){return c&&c.g&&!c.jacked&&
+ !(typeof driving!=='undefined'&&driving.car===c)}
+
+const _tlUpdateCars=updateCars;
+updateCars=function(dt){
+ tl.time+=dt;
+ const saved=[],held=[];
+ for(const c of cars){
+  if(!tlLive(c)||!c.route)continue;
+  const cap=tlCap(c.g.position.x,c.g.position.z,c.heading,c.speed,
+   tlEmergency(c));
+  if(isFinite(cap)&&cap<c.cruise){
+   saved.push([c,c.cruise]);c.cruise=Math.max(0,cap);held.push(c)}
+ }
+ _tlUpdateCars(dt);
+ for(const[c,cruise]of saved)c.cruise=cruise;
+ for(const c of held){
+  /* brake lights on while held; tell traffic-v07 this stop is
+     legitimate so it doesn't horn or put hazards on */
+  if(c.g.userData&&c.g.userData.bl)
+   c.g.userData.bl.emissiveIntensity=2.2;
+  if(c.t7&&c.speed<1.2)c.t7.reason='red-light';
+ }
+ tlRefreshVisuals(false);
+};
+if(typeof updateBus==='function'){
+ const _tlUpdateBus=updateBus;
+ updateBus=function(dt){
+  const cap=tlCap(bus.g.position.x,bus.g.position.z,bus.heading,
+   bus.speed,false);
+  if(isFinite(cap))bus.speed=Math.min(bus.speed,cap);
+  _tlUpdateBus(dt);
+  if(isFinite(cap))bus.speed=Math.min(bus.speed,cap);
+ };
+}
+
+/* ---------- NPC crossing respect ---------- */
+function tlUpdateNPCs(dt){
+ for(const n of npcs){
+  if(!n.g||n.g.visible===false)continue;
+  if(n.cpFleeT>0||n.cpStaggerT>0)continue;      // combat owns them
+  if(typeof n.pause==='number'&&n.pause>9000)continue; // five-a-side etc
+  const x=n.g.position.x,z=n.g.position.z;
+  const hx=Math.sin(n.heading),hz=Math.cos(n.heading);
+  const axis=Math.abs(hx)>=Math.abs(hz)?'EW':'NS';
+  let waiting=false;
+  for(const j of TL_JUNCTIONS){
+   const dx=j.cx-x,dz=j.cz-z;
+   if(Math.abs(dx)>13||Math.abs(dz)>13)continue;
+   /* must actually be heading at the junction centre */
+   const d=Math.hypot(dx,dz)||1;
+   if((dx*hx+dz*hz)/d<.68)continue;
+   let distToBox,corridor;
+   if(axis==='EW'){distToBox=Math.abs(dx)-j.nsHalf;
+    corridor=Math.abs(dz)<j.ewHalf+1.6}
+   else{distToBox=Math.abs(dz)-j.ewHalf;
+    corridor=Math.abs(dx)<j.nsHalf+1.6}
+   if(!corridor)continue;
+   if(distToBox<-0.5){
+    /* already in the box: hurry clear, never wait in traffic */
+    n.g.position.x+=hx*dt*.9;n.g.position.z+=hz*dt*.9;
+    continue;
+   }
+   if(distToBox>3.4)continue;                   // not at the kerb yet
+   if(tlPedState(j,axis)==='red')waiting=true;
+  }
+  if(waiting){
+   n.pause=Math.max(n.pause||0,.4);
+   n.tlWait=true;
+   /* face the crossing while waiting */
+   const j=TL_JUNCTIONS.reduce((a,b)=>
+    Math.hypot(a.cx-x,a.cz-z)<Math.hypot(b.cx-x,b.cz-z)?a:b);
+   n.heading=angLerp(n.heading,Math.atan2(j.cx-x,j.cz-z),dt*3);
+   n.g.rotation.y=n.heading;
+  }else if(n.tlWait){
+   n.tlWait=false;
+   if(typeof n.pause==='number')n.pause=Math.min(n.pause,.05);
+  }
+ }
+}
+
+/* ---------- per-frame (loop hook) ---------- */
+function updateTrafficLights(dt){
+ tlUpdateNPCs(dt);
+ tlRefreshVisuals(false);
+}
+window.updateTrafficLights=updateTrafficLights;
+
+tlBuild();
+
+window.__ATR_LIGHTS={
+ state:()=>({time:+tl.time.toFixed(1),cycle:TL_CYCLE,
+  junctions:TL_JUNCTIONS.map(j=>{const p=tlPhaseAt(j,tl.time);
+   return{id:j.id,name:j.name,phase:p.name,ew:p.ew,ns:p.ns,
+    pedEW:tlPedState(j,'EW'),pedNS:tlPedState(j,'NS'),
+    phaseLeft:+p.left.toFixed(1)}}),
+  heldCars:cars.filter(c=>tlLive(c)&&isFinite(tlCap(
+   c.g.position.x,c.g.position.z,c.heading,c.speed,false))).length,
+  waitingNPCs:npcs.filter(n=>n.tlWait).length}),
+ setPhase:(i,name)=>{const j=TL_JUNCTIONS[i];if(!j)return false;
+  let acc=0;for(const p of TL_PHASES){
+   if(p[0]===name){j.offset=((acc-tl.time)%TL_CYCLE+TL_CYCLE)%TL_CYCLE;
+    tlRefreshVisuals(true);return true}
+   acc+=p[1]}
+  return false},
+ advance:s=>{tl.time+=s;tlRefreshVisuals(true);
+  return window.__ATR_LIGHTS.state()},
+ capFor:c=>c?tlCap(c.g.position.x,c.g.position.z,c.heading,c.speed,
+  tlEmergency(c)):null,
+};
+})();
+
 /* ---------- input ---------- */
 addEventListener('keydown',e=>{if(e.repeat)return;keys[e.code]=true;
  if(e.code==='KeyE')interact();
@@ -11067,6 +12493,804 @@ window.__ATR_MISSIONS = {
   flags: () => ({ ...(fwEnsure() ? S.fw.flags : {}) }),
 };
 
+/* ============================================================================
+   AFTER THE REIGN — random encounters (v0.8 lane)
+   Paste-ready module. Nothing here edits atr.js; it wraps findNear/interact
+   the same way fiveaside.js / vehicles-v04.js do, injects its own small HUD
+   pill + choice panel, and exposes updateEncounters(dt) for the main loop.
+
+   INTEGRATION (parent agent):
+   1. build.py: add a marker tuple mapping the __ENCOUNTERS_V08__ marker to
+      encounters-v08.js.
+   2. atr.js: put that marker AFTER the __MISSIONS_V07__ marker (and after
+      five-a-side/customise if present) so its findNear/interact wrappers
+      chain outermost; it needs scene/box/M/makePerson/animPerson/POI/player/
+      S/say/reward already defined, all of which are by then.
+   3. atr.js loop(): add
+        if(typeof updateEncounters==='function')updateEncounters(dt);
+      after updateNPCs/updateRoutines and before findNear().
+   No template edit, no save-format change: stats ride in S.enc through the
+   existing {...S} save spread.
+
+   DESIGN — no marker-chasing. Encounters only start at a natural anchor
+   (market, bridge, Green, terrace street…) within earshot of where the
+   player already is; if none is near, the scheduler simply waits. There is
+   no objective beam, no map dot and no direction arrow — you hear/see it,
+   walk over, and choose. Every encounter is timed: ignore it and the town
+   carries on without you (no fail state, no rep loss for walking away,
+   except where a choice you made has a consequence). One at a time,
+   roughly every 2–4 minutes of free-roam, never while driving, indoors,
+   mid-match or carrying a delivery.
+
+   THE SIX:
+   - Lost tourist      point the way / walk them there / brush off
+   - Broken-down car   push it to the layby / pay for a tow / leave them
+   - Market shoplifter chase & tag / let them go; then return goods or keep
+   - Busker            tip £2 or £5 / stop and listen / request a song
+   - Stray dog         lead it home to its owner / feed it / shoo it
+   - Neighbour dispute mediate properly / take a side / walk away
+   Outcomes are cash/rep through the existing reward() where positive.
+   QA: window.__ATR_ENCOUNTERS.state() / .force('dog') / .choose(0) / .end()
+   ============================================================================ */
+const ENC={
+  firstDelay:[35,60],      // seconds after entering town before the first one
+  gap:[110,220],           // seconds between encounters
+  earshot:55,              // anchor must be this close to the player to start
+  hear:42,                 // announcement line only if player this close
+};
+const enc={active:null,cool:ENC.firstDelay[0]+Math.random()*(ENC.firstDelay[1]-ENC.firstDelay[0]),
+  lastType:null,choice:null,hudT:0};
+const encDist=(ax,az,bx,bz)=>Math.hypot(ax-bx,az-bz);
+const encRand=(a,b)=>a+Math.random()*(b-a);
+const encPick=a=>a[Math.floor(Math.random()*a.length)];
+const encPlayerDist=(x,z)=>encDist(player.pos.x,player.pos.z,x,z);
+function encStats(){if(!S.enc)S.enc={seen:0,done:{}};return S.enc}
+function encBusy(){return !S.started
+  ||(typeof driving!=='undefined'&&driving.car)
+  ||(typeof isInside==='function'&&isInside())
+  ||(typeof fiveAsideActive==='function'&&fiveAsideActive())
+  ||(typeof carrying!=='undefined'&&carrying)}
+function encPay(cash,rep,msg){ // reward() only reads well for positives
+  if(cash>=0&&rep>=0&&typeof reward==='function'){reward(cash,rep,msg);return}
+  S.cash=Math.max(0,S.cash+cash);S.rep+=rep;
+  say('',msg+(cash?'  ·  '+(cash>0?'+':'−')+'£'+Math.abs(cash):'')
+    +(rep?'  ·  '+(rep>0?'+':'−')+Math.abs(rep)+' rep':''));
+  if(typeof updateMissionHUD==='function')updateMissionHUD();
+  if(typeof saveGame==='function')saveGame(true)}
+
+/* ---------- actors & props (own cast, never in `npcs`, so routines,
+   combat and missions never fight over them) ---------- */
+const ENC_SHIRTS=[0x7a4a3a,0x3a5a6e,0x6e7a3a,0x8c5a6e,0x4a4a52,0xa65a3a,0x2e6b5e];
+const ENC_SKIN=[0x8a5f45,0xc18c68,0x6e4a34,0xd0a17e,0xa8765a];
+function encActor(x,z,opts){const p=makePerson(encPick(ENC_SHIRTS),encPick(ENC_SKIN),opts||{});
+  p.g.position.set(x,0,z);p.heading=encRand(0,6.28);p.speed=0;return p}
+function encMove(a,tx,tz,speed,dt){const dx=tx-a.g.position.x,dz=tz-a.g.position.z;
+  const d=Math.hypot(dx,dz);a.speed=0;
+  if(d<.35)return true;
+  a.heading=angLerp(a.heading,Math.atan2(dx,dz),dt*6);
+  const step=Math.min(d,speed*dt);
+  a.g.position.x+=Math.sin(a.heading)*step;a.g.position.z+=Math.cos(a.heading)*step;
+  if(typeof resolveCollisions==='function')resolveCollisions(a.g.position,.38);
+  a.speed=speed;return d<.8}
+function encFace(a,x,z,dt){a.heading=angLerp(a.heading,
+  Math.atan2(x-a.g.position.x,z-a.g.position.z),dt*5);a.speed=0}
+function encProp(build){const g=new THREE.Group();build(g);scene.add(g);return g}
+
+/* ---------- HUD pill + choice panel (injected, no template edit) ---------- */
+let encPill=null,encPanel=null;
+function encUI(){if(encPill||typeof document==='undefined')return;
+  encPill=document.createElement('div');
+  encPill.style.cssText='position:fixed;left:50%;transform:translateX(-50%);top:64px;'
+    +'z-index:40;background:rgba(16,20,18,.82);color:#eef3e4;border:1px solid rgba(213,243,106,.45);'
+    +'border-radius:999px;padding:6px 14px;font:600 12px/1.3 system-ui,sans-serif;'
+    +'letter-spacing:.04em;display:none;pointer-events:none;text-align:center;max-width:88vw';
+  document.body.appendChild(encPill);
+  encPanel=document.createElement('div');
+  encPanel.style.cssText='position:fixed;left:50%;transform:translateX(-50%);bottom:118px;'
+    +'z-index:41;background:rgba(16,20,18,.92);color:#eef3e4;border:1px solid rgba(213,243,106,.5);'
+    +'border-radius:14px;padding:12px 14px;font:500 14px/1.45 system-ui,sans-serif;'
+    +'display:none;max-width:min(440px,92vw);box-shadow:0 10px 30px rgba(0,0,0,.45)';
+  document.body.appendChild(encPanel);
+  if(typeof document.addEventListener==='function')
+    document.addEventListener('keydown',e=>{
+      if(!enc.choice)return;
+      if(e.code==='Escape'){encCloseChoice();return}
+      const i=['Digit1','Digit2','Digit3'].indexOf(e.code);
+      if(i>=0&&enc.choice.options[i])encChoose(i)})}
+function encShowPill(text){encUI();if(!encPill)return;
+  encPill.textContent=text;encPill.style.display=text?'block':'none'}
+function encOpenChoice(title,options,onPick){encUI();
+  enc.choice={options,onPick};
+  if(!encPanel)return;
+  encPanel.innerHTML='<div style="margin-bottom:8px">'+title+'</div>'
+    +options.map((o,i)=>'<button data-enc-opt="'+i+'" style="display:block;width:100%;'
+      +'margin:5px 0;padding:10px 12px;border-radius:10px;border:1px solid rgba(213,243,106,.55);'
+      +'background:rgba(213,243,106,.12);color:#eef3e4;font:600 14px system-ui,sans-serif;'
+      +'text-align:left;cursor:pointer">'+(i+1)+' · '+o+'</button>').join('');
+  encPanel.style.display='block';
+  encPanel.querySelectorAll('button').forEach(b=>
+    b.addEventListener('click',()=>encChoose(+b.dataset.encOpt)));
+  if(document.pointerLockElement&&document.exitPointerLock)document.exitPointerLock()}
+function encCloseChoice(){enc.choice=null;if(encPanel)encPanel.style.display='none'}
+function encChoose(i){if(!enc.choice)return;const c=enc.choice;encCloseChoice();c.onPick(i)}
+
+/* ---------- encounter definitions ----------
+   Each: anchors (natural spots), hours [from,to] in S.time, ttl seconds,
+   start(e) builds actors/props + opening line, update(e,dt) returns false
+   when finished, prompt(e) -> {x,z,r,label} | null, interact(e) on E/TALK.
+   e = {type,t,ttl,phase,actors:[],props:[],data:{}}                     */
+const ENC_DEFS={
+ tourist:{title:'Lost tourist',hours:[8,21],ttl:150,
+  anchors:[[-10,2],[10,2],[-26,-26],[38,70],[20,26]],
+  start(e){const dest=encPick([
+      {name:'Rochdale station',x:POI.station.x,z:POI.station.z},
+      {name:'Neeli Masjid',x:POI.masjid.x,z:POI.masjid.z},
+      {name:'the market',x:POI.market.x,z:POI.market.z},
+      {name:'Deeplish Green',x:POI.park.x,z:POI.park.z}]);
+    e.data.dest=dest;e.data.name=encPick(['Margaret','Dev','Sofia','Callum','Ruth (no, another one)']);
+    const a=encActor(e.x,e.z,{});e.actors.push(a);
+    const map=box(0,1.25,.34,.42,.3,.03,M(0xe8e4d8,.9),a.g,false);map.rotation.x=-.5;
+    e.data.open=e.data.name+': “Sorry love — I’m looking for '+dest.name
+      +'. My phone’s died and every street looks the same.”'},
+  update(e,dt){const a=e.actors[0],d=e.data.dest;
+    if(e.phase==='follow'){
+      if(encDist(a.g.position.x,a.g.position.z,d.x,d.z)<9){
+        say(e.data.name,'“This is it! You’re a star. Here — get yourself a brew.”');
+        encPay(5,4,'Walked '+e.data.name+' to '+d.name);return false}
+      if(encPlayerDist(a.g.position.x,a.g.position.z)>55){
+        say('','You lost '+e.data.name+' in the crowd.');return false}
+      const back=2.3,tx=player.pos.x-Math.sin(player.heading)*back,
+        tz=player.pos.z-Math.cos(player.heading)*back;
+      if(encPlayerDist(a.g.position.x,a.g.position.z)>3.2)encMove(a,tx,tz,3.4,dt);
+      else encFace(a,player.pos.x,player.pos.z,dt);
+      e.hint='Walk '+e.data.name+' to '+d.name;return true}
+    encFace(a,player.pos.x,player.pos.z,dt);return true},
+  prompt(e){return e.phase==='ask'
+    ?{x:e.actors[0].g.position.x,z:e.actors[0].g.position.z,r:3.2,
+      label:'Help '+e.data.name+' find '+e.data.dest.name}:null},
+  interact(e){const d=e.data.dest;
+    const dx=d.x-player.pos.x,dz=d.z-player.pos.z;
+    const dir=Math.abs(dx)>Math.abs(dz)?(dx>0?'east, over the river':'west, over the river')
+      :(dz>0?'south, down towards the station side':'north, up the hill side');
+    encOpenChoice(e.data.name+' needs '+d.name+'. It’s '+dir+' from here.',
+      ['Point the way properly','“Come on, I’ll walk you there”','“Dunno, sorry”'],
+      i=>{if(i===0){say('','You give proper Rochdale directions — past the shop, over the bridge, can’t miss it.');
+          encPay(0,3,e.data.name+' heads off the right way');encEnd(true)}
+        else if(i===1){e.phase='follow';e.ttl=Math.max(e.ttl,150);
+          say(e.data.name,'“Oh, would you? Lead on then.”')}
+        else{say(e.data.name,'“Right. Thanks anyway.”');encEnd(false)}})}},
+
+ breakdown:{title:'Broken-down car',hours:[6,23],ttl:170,
+  anchors:[[30,14],[-30,-14],[62,20],[-62,44],[30,-46]],
+  start(e){const heading=e.x>0?0:Math.PI;e.data.heading=heading;
+    const car=(typeof makeCarBody==='function')?makeCarBody(encPick([0x7a3b2e,0x2e4a5e,0x5a5a52]))
+      :encProp(g=>box(0,.6,0,1.8,.7,4.2,M(0x7a3b2e,.5),g));
+    car.position.set(e.x,0,e.z);car.rotation.y=heading;scene.add(car);e.props.push(car);
+    e.data.car=car;e.data.pushed=0;e.data.need=13;
+    const a=encActor(e.x+1.6,e.z,{cap:0x333a40});e.actors.push(a);e.data.name=encPick(['Imran','Kev','Alison','Tariq']);
+    e.data.open=e.data.name+': “It just died on me. Hazards on, no power — '
+      +'give us a push to the layby and I’ll sort you out?”'},
+  update(e,dt){const a=e.actors[0],car=e.data.car,h=e.data.heading;
+    if(car.userData&&car.userData.bl)
+      car.userData.bl.emissiveIntensity=(Math.sin(e.t*7)>0)?.9:.08; // hazards
+    if(e.phase==='push'){
+      const bx=car.position.x-Math.sin(h)*2.6,bz=car.position.z-Math.cos(h)*2.6;
+      const inZone=encPlayerDist(bx,bz)<2.1;
+      e.hint=inZone?'Pushing… keep going':'Get behind the car and push';
+      if(inZone){const step=.85*dt;e.data.pushed+=step;
+        car.position.x+=Math.sin(h)*step;car.position.z+=Math.cos(h)*step;
+        player.stamina=Math.max(0,player.stamina-6*dt);
+        encMove(a,car.position.x+1.5,car.position.z+Math.sin(h)*1.2,1.6,dt);
+        if(e.data.pushed>=e.data.need){
+          say(e.data.name,'“That’ll do — safe off the road. You’re a lifesaver.”');
+          encPay(15,6,'Pushed '+e.data.name+'’s car clear');return false}}
+      else encFace(a,player.pos.x,player.pos.z,dt);
+      return true}
+    encFace(a,player.pos.x,player.pos.z,dt);return true},
+  prompt(e){return e.phase==='ask'
+    ?{x:e.actors[0].g.position.x,z:e.actors[0].g.position.z,r:3.4,
+      label:'Help '+e.data.name+' with the car'}:null},
+  interact(e){encOpenChoice(e.data.name+'’s car is dead in the road, hazards flashing.',
+    ['Push it to the layby','Pay £15 for a tow truck','“Sorry, I’m in a rush”'],
+    i=>{if(i===0){e.phase='push';e.ttl=Math.max(e.ttl,120);
+        say(e.data.name,'“Right — you push, I’ll steer. Mind your back.”')}
+      else if(i===1){if(S.cash<15){say('','Not enough cash for a tow.');return}
+        S.cash-=15;say(e.data.name,'“You didn’t have to do that. Thank you.”');
+        encPay(0,5,'Sorted '+e.data.name+' a tow');encEnd(true)}
+      else{say(e.data.name,'“Course. Everyone is.”');encEnd(false)}})}},
+
+ shoplifter:{title:'Market shoplifter',hours:[8,18],ttl:75,
+  anchors:[[16,16],[20,20],[12,24]],
+  start(e){e.phase='chase';
+    const thief=encActor(e.x,e.z,{cap:0x15181b});e.actors.push(thief);
+    box(.42,.95,.1,.34,.44,.24,M(0xd5f36a,.8),thief.g,false); // stolen bag
+    const holder=encActor(e.x+2.4,e.z+1.6,{});e.actors.push(holder);
+    e.data.escape=encPick([[-24,0],[40,-6],[16,58],[-24,32]]);
+    e.data.name=encPick(['the stallholder','Mrs Iqbal','old Frank']);
+    e.data.open=e.data.name+': “Oi! He’s off with my takings bag — stop him!”'},
+  update(e,dt){const thief=e.actors[0],holder=e.actors[1];
+    encFace(holder,thief.g.position.x,thief.g.position.z,dt);
+    if(e.phase==='chase'){
+      const[ex,ez]=e.data.escape;
+      e.hint='Catch him — get close and grab the bag';
+      if(encMove(thief,ex,ez,4.55,dt)||e.ttl<1){
+        say(e.data.name,'“Gone. That’s a week’s takings, that is.”');
+        encEnd(false);return false}
+      return true}
+    if(e.phase==='caught'){encFace(thief,player.pos.x,player.pos.z,dt);return true}
+    return true},
+  prompt(e){return e.phase==='chase'
+    ?{x:e.actors[0].g.position.x,z:e.actors[0].g.position.z,r:2.0,
+      label:'Grab the bag'}:null},
+  interact(e){if(e.phase!=='chase')return;e.phase='caught';e.ttl=Math.max(e.ttl,45);
+    encOpenChoice('You’ve got him by the sleeve, bag in hand. He’s not fighting — just panicking.',
+      ['Take the bag back to the stall','“Go on. But the bag stays with me.” (£20 inside)','Let him go, bag and all'],
+      i=>{if(i===0){say(e.data.name,'“Everything’s here. You’re a good ’un.”');
+          encPay(10,7,'Recovered the market takings');encEnd(true)}
+        else if(i===1){if(typeof cpAddHeat==='function')cpAddHeat(.8,'kept the takings');
+          encPay(20,-4,'Kept the takings. Word travels.');encEnd(true)}
+        else{say('','He’s gone before you’ve finished the sentence.');encEnd(false)}})}},
+
+ busker:{title:'Busker',hours:[9,22],ttl:180,
+  anchors:[[-8,-3],[9,4],[16,13],[-16,-11],[44,-10]],
+  start(e){const a=encActor(e.x,e.z,{});e.actors.push(a);
+    const guitar=box(.18,1.05,.34,.5,.66,.12,M(0x8a5a34,.8),a.g,false);
+    guitar.rotation.z=.6;guitar.rotation.x=-.3;
+    const hat=encProp(g=>{const h=new THREE.Mesh(CYL,M(0x33302a,.95));
+      h.scale.set(.55,.16,.55);h.position.set(e.x+.7,.08,e.z+.9);g.add(h)});
+    e.props.push(hat);e.data.listened=0;e.data.name=encPick(['Wren','Old Sal','Jude','Marla']);
+    e.data.open=e.data.name+' is busking — something old, played properly. '
+      +'A few people have slowed down to listen.'},
+  pose(e){const a=e.actors[0];
+    a.armR.rotation.x=-.9+Math.sin(e.t*7)*.35; // strumming
+    a.armL.rotation.x=-.7;a.g.rotation.y=a.heading+Math.sin(e.t*.8)*.12},
+  update(e,dt){const a=e.actors[0];a.speed=0;
+    if(e.phase==='listen'){
+      if(encPlayerDist(e.x,e.z)<7){e.data.listened+=dt;
+        e.hint='Listening… '+Math.max(0,Math.ceil(20-e.data.listened))+'s';
+        if(e.data.listened>=20){player.stamina=100;
+          say(e.data.name,'“Cheers for actually listening. Most just walk past.”');
+          encPay(0,4,'Stopped for '+e.data.name+'’s set — stamina restored');
+          return false}}
+      else e.hint='Stay close to listen';
+      return true}
+    return true},
+  prompt(e){return e.phase==='ask'
+    ?{x:e.x,z:e.z,r:3.4,label:'Listen to '+e.data.name+' busk'}:null},
+  interact(e){encOpenChoice(e.data.name+' finishes the verse and nods at the hat.',
+    ['Tip £2','Tip £5','Stop and listen to a full song','Request “something northern”'],
+    i=>{if(i===0||i===1){const amt=i?5:2;
+        if(S.cash<amt){say('','Not enough cash to tip.');return}
+        S.cash-=amt;say(e.data.name,'“Ta very much.”');
+        encPay(0,i?4:2,'Tipped '+e.data.name);encEnd(true)}
+      else if(i===2){e.phase='listen';e.ttl=Math.max(e.ttl,60);
+        say('','You stop. The bridge, the river, the song — Rochdale at its best.')}
+      else{say(e.data.name,'“Northern? Everything I play is northern, love.”');
+        e.phase='listen';e.ttl=Math.max(e.ttl,60)}})}},
+
+ dog:{title:'Stray dog',hours:[6,23],ttl:200,
+  anchors:[[44,-24],[-40,22],[22,36],[-20,-36],[54,30]],
+  start(e){const dog=encProp(g=>{const coat=M(0x8a6a4a,.95);
+      box(0,.48,0,.42,.42,.78,coat,g);                       // body
+      box(0,.66,.48,.34,.32,.34,coat,g);                     // head
+      box(0,.56,.72,.18,.16,.22,M(0x6e543a,.95),g,false);    // muzzle
+      box(-.14,.86,.42,.09,.2,.05,coat,g,false);             // ears
+      box(.14,.86,.42,.09,.2,.05,coat,g,false);
+      const tail=box(0,.62,-.48,.09,.09,.34,coat,g,false);tail.rotation.x=-.7;
+      e.data.tail=tail;
+      for(const sx of[-.14,.14])for(const sz of[-.26,.26])
+        box(sx,.16,sz,.11,.34,.11,coat,g,false);
+      box(0,.62,.34,.4,.09,.4,M(0xb03a2e,.8),g,false)});     // red collar
+    dog.position.set(e.x,0,e.z);e.props.push(dog);e.data.dog=dog;
+    e.data.home=encPick([{x:-52,z:36,who:'Mrs Akhtar'},{x:54,z:-34,who:'the Patels'},
+      {x:-52,z:-34,who:'Mr Doyle'},{x:22,z:52,who:'young Sam'}]);
+    e.data.name=encPick(['Biscuit','Rolo','Pepper','Chip']);
+    e.data.open='A dog with a red collar is trotting round in circles, '
+      +'looking at everyone who passes. No owner in sight.'},
+  update(e,dt){const dog=e.data.dog;
+    if(e.data.tail)e.data.tail.rotation.y=Math.sin(e.t*9)*.6; // wag
+    if(e.phase==='lead'){const home=e.data.home;
+      if(encDist(dog.position.x,dog.position.z,home.x,home.z)<5){
+        say(home.who,'“'+e.data.name+'! Where have you been? Thank you — '
+          +'he slipped his lead by the Green.”');
+        encPay(10,6,'Brought '+e.data.name+' home');return false}
+      const d=encPlayerDist(dog.position.x,dog.position.z);
+      e.hint=d>16?e.data.name+' has stopped — wait for him'
+        :'Lead '+e.data.name+' home — steady pace';
+      if(d>3&&d<=26){const tx=player.pos.x-Math.sin(player.heading)*1.8,
+          tz=player.pos.z-Math.cos(player.heading)*1.8;
+        const dx=tx-dog.position.x,dz=tz-dog.position.z,dd=Math.hypot(dx,dz);
+        dog.rotation.y=Math.atan2(dx,dz);
+        const sp=Math.min(4.2,1.2+dd*.55),step=Math.min(dd,sp*dt);
+        dog.position.x+=Math.sin(dog.rotation.y)*step;
+        dog.position.z+=Math.cos(dog.rotation.y)*step;
+        dog.position.y=Math.abs(Math.sin(e.t*10))*.05}
+      else if(d>26){say('',''+e.data.name+' has wandered off again.');return false}
+      return true}
+    dog.rotation.y+=Math.sin(e.t*.7)*dt*.8; // sniffing about
+    return true},
+  prompt(e){return e.phase==='ask'
+    ?{x:e.data.dog.position.x,z:e.data.dog.position.z,r:3.0,
+      label:'Check the dog’s collar'}:null},
+  interact(e){encOpenChoice('The tag reads “'+e.data.name+'” and an address '
+      +'over by '+e.data.home.who+'’s. He’s friendly, just lost.',
+    ['Lead him home','Buy him a sausage roll first (£3)','Shoo him off'],
+    i=>{if(i===2){say('','He trots off, tail down. Someone’s still looking for him.');
+        encEnd(false);return}
+      if(i===1){if(S.cash<3){say('','Not enough cash.');return}
+        S.cash-=3;player.stamina=Math.min(100,player.stamina+10);
+        say('',''+e.data.name+' demolishes the sausage roll. Best mates now.')}
+      e.phase='lead';e.ttl=Math.max(e.ttl,180);
+      say('',''+e.data.name+' falls in at your heel. Steady pace — he won’t keep up if you sprint off.')})}},
+
+ dispute:{title:'Neighbour dispute',hours:[8,22],ttl:160,
+  anchors:[[-48,24],[48,24],[-48,-40],[16,44],[-16,44]],
+  start(e){const a=encActor(e.x-1.1,e.z,{}),b=encActor(e.x+1.1,e.z+.4,{cap:0x2e4a3a});
+    e.actors.push(a,b);
+    const bins=encProp(g=>{for(const dx of[-.5,.1,.7]){
+      const bin=new THREE.Mesh(CYL,M(dx?0x3a5a3a:0x5a4a2e,.9));
+      bin.scale.set(.55,.95,.55);bin.position.set(e.x+dx,.48,e.z-1.2);g.add(bin)}});
+    e.props.push(bins);e.data.stage=0;
+    e.data.a=encPick(['Sharon','Debbie','Farah']);e.data.b=encPick(['Gary','Mick','Yusuf']);
+    e.data.open=e.data.a+' and '+e.data.b+' are having it out over the bins '
+      +'again — whose turn, whose mess, whose fence. It’s getting loud.'},
+  update(e,dt){const[a,b]=e.actors;
+    encFace(a,b.g.position.x,b.g.position.z,dt);
+    encFace(b,a.g.position.x,a.g.position.z,dt);
+    if(e.ttl<25&&e.phase==='ask')e.hint='It’s about to kick off properly…';
+    return true},
+  pose(e){const[a,b]=e.actors;
+    a.armR.rotation.x=-1.2+Math.sin(e.t*5)*.4;   // pointing/gesturing
+    b.armL.rotation.x=-1.2+Math.cos(e.t*4.4)*.4},
+  prompt(e){return e.phase==='ask'
+    ?{x:e.x,z:e.z,r:3.6,label:'Step in — '+e.data.a+' v '+e.data.b}:null},
+  interact(e){const A=e.data.a,B=e.data.b;
+    encOpenChoice(A+': “His bins, my path, every single week.”  '
+      +B+': “She moved the fence line, ask anyone.”',
+    ['Hear them both out, properly','Side with '+A,'Side with '+B,'“Not my circus” — walk away'],
+    i=>{if(i===3){say('','You leave them to it. The shouting follows you down the street.');
+        encEnd(false);return}
+      if(i===1||i===2){const winner=i===1?A:B,loser=i===1?B:A;
+        say(winner,'“See? Even he can see it.”');
+        setTimeout(()=>say(loser,'“Course. Mates stick together round here.”'),2600);
+        encPay(0,1,'Took a side — '+loser+' won’t forget it');encEnd(true);return}
+      /* mediate: second beat, the actual compromise */
+      say('','Ten minutes of bin rotas and fence lines. Underneath it: '
+        +'both of them are just tired of feeling ignored.');
+      setTimeout(()=>{if(!enc.active||enc.active!==e)return;
+        encOpenChoice('A rota on the gate, fence measured together on Saturday. '
+          +'Both of them are looking at you.',
+        ['“Shake on it. Both of you.”','“Sort it between yourselves, then.”'],
+        j=>{if(j===0){say(A,'“…Fine. Saturday. And he’s making the tea.”');
+            encPay(0,7,'Settled the great bin dispute of the street');encEnd(true)}
+          else{say(B,'“Right. Brilliant. Thanks for nothing.”');encEnd(false)}})},3200);
+      e.ttl=Math.max(e.ttl,40)})}},
+};
+
+/* ---------- scheduler / lifecycle ---------- */
+function encEligible(type,def){const h=S.time%24;
+  if(h<def.hours[0]||h>=def.hours[1])return null;
+  const near=def.anchors.filter(([x,z])=>encPlayerDist(x,z)<ENC.earshot
+    &&encPlayerDist(x,z)>7);
+  return near.length?encPick(near):null}
+function encStart(type,anchor){const def=ENC_DEFS[type];if(!def||enc.active)return false;
+  const e={type,def,t:0,ttl:def.ttl,phase:'ask',actors:[],props:[],data:{},
+    x:anchor[0],z:anchor[1],hint:null,announced:false};
+  enc.active=e;def.start(e);
+  const st=encStats();st.seen++;
+  if(encPlayerDist(e.x,e.z)<ENC.hear&&e.data.open){say('',e.data.open);e.announced=true}
+  return true}
+function encEnd(done){const e=enc.active;if(!e)return;
+  if(done){const st=encStats();st.done[e.type]=(st.done[e.type]||0)+1}
+  encCloseChoice();encShowPill('');
+  for(const a of e.actors)scene.remove(a.g);
+  for(const p of e.props)scene.remove(p);
+  enc.lastType=e.type;enc.active=null;
+  enc.cool=encRand(ENC.gap[0],ENC.gap[1])}
+function updateEncounters(dt){encUI();
+  const e=enc.active;
+  if(!e){if(encBusy())return;
+    enc.cool-=dt;if(enc.cool>0)return;
+    const types=Object.keys(ENC_DEFS).filter(t=>t!==enc.lastType);
+    // shuffle so no type is systematically first
+    for(let i=types.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));
+      [types[i],types[j]]=[types[j],types[i]]}
+    for(const t of types){const anchor=encEligible(t,ENC_DEFS[t]);
+      if(anchor){encStart(t,anchor);break}}
+    if(!enc.active)enc.cool=18; // nothing near: check again shortly, no spawning across town
+    return}
+  e.t+=dt;if(!enc.choice)e.ttl-=dt; // choices don't time out under your finger
+  if(e.ttl<=0){say('','The moment passes. Rochdale carries on.');encEnd(false);return}
+  if(!e.announced&&encPlayerDist(e.x,e.z)<ENC.hear&&e.data.open){
+    say('',e.data.open);e.announced=true}
+  if(e.def.update(e,dt)===false){if(enc.active===e)encEnd(true);return}
+  for(const a of e.actors){a.g.rotation.y=a.heading;animPerson(a,dt,a.speed||0)}
+  if(e.def.pose)e.def.pose(e,dt);
+  /* pill: name + time + hint, only in earshot — no arrow, no marker */
+  enc.hudT-=dt;
+  if(enc.hudT<=0){enc.hudT=.25;
+    if(encPlayerDist(e.x,e.z)<ENC.hear)
+      encShowPill(e.def.title+' · '+Math.ceil(e.ttl)+'s'
+        +(e.hint?' — '+e.hint:''));
+    else encShowPill('')}}
+
+/* ---------- interact prompt wiring (wraps, originals untouched) ---------- */
+const _encFindNear=findNear,_encInteract=interact;
+findNear=function(){_encFindNear();
+  const e=enc.active;if(!e||enc.choice)return;
+  if(typeof driving!=='undefined'&&driving.car)return;
+  const p=e.def.prompt(e);if(!p)return;
+  if(encPlayerDist(p.x,p.z)<p.r){near={kind:'encounter',label:p.label};
+    const el=document.getElementById('prompt');
+    if(el){el.innerHTML='<b>'+(document.body.classList.contains('touch')?'TALK':'E')
+      +'</b> · '+p.label;el.style.opacity=1}}};
+interact=function(){if(enc.active&&near&&near.kind==='encounter'){
+    enc.active.def.interact(enc.active);return}
+  _encInteract()};
+
+window.__ATR_ENCOUNTERS={
+  state:()=>({active:enc.active?enc.active.type:null,
+    phase:enc.active?enc.active.phase:null,
+    ttl:enc.active?Math.round(enc.active.ttl):0,cool:Math.round(enc.cool),
+    x:enc.active?enc.active.x:null,z:enc.active?enc.active.z:null,
+    stats:S.enc||null}),
+  force:type=>{if(enc.active)encEnd(false);
+    const def=ENC_DEFS[type];if(!def)return false;
+    const a=def.anchors[0];
+    return encStart(type,[player.pos.x+6,player.pos.z+4])||encStart(type,a)},
+  choose:i=>encChoose(i),end:()=>encEnd(false),
+  types:()=>Object.keys(ENC_DEFS)};
+
+/* ============================================================================
+   AFTER THE REIGN — street races (v0.8 lane)
+   Checkpoint circuit: Milkstone Road -> Moss Street -> Bridge 2 -> Dane
+   Street -> Bridge 1 -> finish. 2 laps v rival "Kade", £25 entry, £120 prize.
+
+   INTEGRATION (parent agent, 3 edits):
+   1. build.py: add marker tuple mapping the __RACES_V08__ marker to races-v08.js
+   2. atr.js: put that marker AFTER the vehicles/fiveaside markers (it wraps
+      findNear/interact and must chain outermost; needs driving, parkedGroups,
+      makeCarBody, resolveCollisions, S, say, reward, saveGame, yaw).
+   3. atr.js loop(): add  if(typeof updateRaces==='function')updateRaces(dt);
+      after updateCars(dt);  (before findNear()).
+   No template/save-format change: S.raceBoard / S.raceWins / S.raceEntered
+   persist via the normal {...S} save spread.
+   HOW TO RACE: drive slowly to the gantry on Milkstone Road (x=18,z=0),
+   press E / EXIT-button prompt "Street race". R (or RESET touch button)
+   respawns at the last checkpoint. Getting out of the car abandons the race.
+   QA: window.__ATR_RACES.state()/.start()/.abandon()/.skipCp()/.finish()
+   ============================================================================ */
+const RACE={
+ entry:25,prize:120,laps:2,
+ start:{x:18,z:0,r:11},               // gantry / prompt zone, Milkstone Rd
+ grid:{x:15,z:-1.9,heading:Math.PI/2},// eastbound, UK left lane
+ rivalGrid:{x:15,z:1.9,heading:Math.PI/2},
+ rivalName:'Kade',
+ cps:[ /* sequential — bridges are the only river crossings, as the map is */
+  {x:32,z:0, r:10,name:'Milkstone corner'},
+  {x:32,z:16,r:9, name:'Milkstone Road'},
+  {x:32,z:32,r:10,name:'Moss Street corner'},
+  {x:0, z:32,r:9, name:'Bridge 2 · Moss Street'},
+  {x:-32,z:32,r:10,name:'Dane Street corner'},
+  {x:-32,z:16,r:9, name:'Dane Street'},
+  {x:-32,z:0, r:10,name:'Town centre corner'},
+  {x:0, z:0, r:9, name:'Bridge 1 · River Roch'},
+  {x:18,z:0, r:8, name:'Start / finish'},
+ ],
+};
+const race={active:false,phase:'idle',count:0,time:0,lap:1,cp:0,lapStart:0,
+ lapTimes:[],bestLap:0,wrongT:0,wrong:false,finished:false,rival:null,
+ rivalCp:0,rivalLap:1,rivalDone:false,rivalTime:0,finishGrace:0,msgT:0};
+const raceDist=(ax,az,bx,bz)=>Math.hypot(ax-bx,az-bz);
+const raceFmt=t=>{if(!isFinite(t)||t<=0)return'--:--.-';
+ const m=Math.floor(t/60),s=t-m*60;return m+':'+(s<10?'0':'')+s.toFixed(1)};
+function raceBoard(){if(!Array.isArray(S.raceBoard))S.raceBoard=[];return S.raceBoard}
+
+/* ---------- visuals: gantry + next-checkpoint ring/beam + guide arrow ---------- */
+let raceRing=null,raceBeam=null,raceArrow3d=null;
+(function raceBuildVisuals(){
+ if(typeof scene==='undefined'||typeof THREE==='undefined')return;
+ const postMat=(typeof MAT!=='undefined'&&MAT.dark)?MAT.dark:M(0x22282d,.85);
+ for(const s of[-1,1])box(RACE.start.x,2.6,s*5.6,.35,5.2,.35,postMat,scene,false);
+ const banner=new THREE.Mesh(new THREE.PlaneGeometry(11,1.15),
+  new THREE.MeshBasicMaterial({map:signTex('MILKSTONE STREET RACE','#15181b','#d5f36a'),
+   side:THREE.DoubleSide}));
+ banner.position.set(RACE.start.x,5.1,0);banner.rotation.y=Math.PI/2;scene.add(banner);
+ /* chequered start line */
+ const chk=(typeof MAT!=='undefined'&&MAT.white)?MAT.white:M(0xe6e4da,.8);
+ for(let i=0;i<8;i++)box(RACE.start.x,0.045,-4.9+i*1.4,.9,.02,1.35,
+  i%2?postMat:chk,scene,false);
+ raceRing=new THREE.Mesh(new THREE.TorusGeometry(4.6,.16,8,36),
+  new THREE.MeshBasicMaterial({color:0xd5f36a,transparent:true,opacity:.9}));
+ raceRing.rotation.x=Math.PI/2;raceRing.position.y=.35;raceRing.visible=false;
+ scene.add(raceRing);
+ raceBeam=new THREE.Mesh(new THREE.CylinderGeometry(.45,.85,16,12,1,true),
+  new THREE.MeshBasicMaterial({color:0xd5f36a,transparent:true,opacity:.18,
+   depthWrite:false,side:THREE.DoubleSide}));
+ raceBeam.position.y=8;raceBeam.visible=false;scene.add(raceBeam);
+ raceArrow3d=new THREE.Mesh(new THREE.ConeGeometry(.42,1.25,4),
+  new THREE.MeshBasicMaterial({color:0xd5f36a}));
+ raceArrow3d.visible=false;scene.add(raceArrow3d);
+})();
+
+/* ---------- HUD (injected, no template edit) ---------- */
+let raceHud=null,raceCountEl=null,raceResetBtn=null;
+(function raceBuildHud(){
+ if(typeof document==='undefined')return;
+ raceHud=document.createElement('div');
+ raceHud.style.cssText='position:fixed;left:50%;top:52px;transform:translateX(-50%);'+
+  'z-index:40;display:none;text-align:center;pointer-events:none;'+
+  'font:700 13px/1.45 system-ui,sans-serif;color:#fff;text-shadow:0 1px 4px #000;'+
+  'background:rgba(10,14,16,.55);border:1px solid rgba(213,243,106,.5);'+
+  'border-radius:12px;padding:6px 14px;min-width:210px';
+ document.body.appendChild(raceHud);
+ raceCountEl=document.createElement('div');
+ raceCountEl.style.cssText='position:fixed;left:50%;top:34%;transform:translate(-50%,-50%);'+
+  'z-index:41;display:none;pointer-events:none;text-align:center;'+
+  'font:900 76px/1 system-ui,sans-serif;color:#d5f36a;text-shadow:0 3px 14px #000';
+ document.body.appendChild(raceCountEl);
+ raceResetBtn=document.createElement('button');
+ raceResetBtn.textContent='RESET';
+ raceResetBtn.style.cssText='position:fixed;right:14px;bottom:150px;z-index:40;'+
+  'display:none;width:58px;height:58px;border-radius:50%;border:1px solid rgba(213,243,106,.7);'+
+  'background:rgba(10,14,16,.55);color:#d5f36a;font:800 11px system-ui,sans-serif';
+ raceResetBtn.addEventListener('pointerdown',e=>{e.preventDefault();raceResetToCp()});
+ document.body.appendChild(raceResetBtn);
+})();
+function raceHudShow(on){if(raceHud)raceHud.style.display=on?'block':'none';
+ if(raceResetBtn)raceResetBtn.style.display=
+  (on&&document.body.classList.contains('touch'))?'block':'none';
+ if(!on&&raceCountEl)raceCountEl.style.display='none'}
+
+/* ---------- rival car ---------- */
+function raceSpawnRival(){
+ if(race.rival)return race.rival;
+ const g=makeCarBody(0x8c2e3a);scene.add(g);
+ race.rival={g,heading:RACE.rivalGrid.heading,speed:0,steer:0};
+ return race.rival;
+}
+function racePlaceRival(){
+ const r=raceSpawnRival();
+ r.g.position.set(RACE.rivalGrid.x,0,RACE.rivalGrid.z);
+ r.heading=RACE.rivalGrid.heading;r.speed=0;r.steer=0;
+ r.g.rotation.y=r.heading;r.g.visible=true;
+}
+function raceProgress(lap,cp,x,z){
+ const t=RACE.cps[cp],prev=RACE.cps[(cp+RACE.cps.length-1)%RACE.cps.length];
+ const seg=Math.max(raceDist(prev.x,prev.z,t.x,t.z),1);
+ const frac=clamp(1-raceDist(x,z,t.x,t.z)/seg,0,1);
+ return (lap-1)*RACE.cps.length+cp+frac;
+}
+function raceUpdateRival(dt){
+ const r=race.rival;if(!r||race.phase!=='racing')return;
+ const t=RACE.cps[race.rivalCp];
+ const dx=t.x-r.g.position.x,dz=t.z-r.g.position.z,d=Math.hypot(dx,dz);
+ if(d<t.r){
+  race.rivalCp++;
+  if(race.rivalCp>=RACE.cps.length){race.rivalCp=0;race.rivalLap++;
+   if(race.rivalLap>RACE.laps&&!race.rivalDone){
+    race.rivalDone=true;race.rivalTime=race.time;
+    say(RACE.rivalName,'That’s the race. Catch me next time.');
+    race.finishGrace=45}}
+  return;
+ }
+ /* steering: chase checkpoint, look through corners */
+ const wantH=Math.atan2(dx,dz);
+ let dh=wantH-r.heading;
+ while(dh>Math.PI)dh-=Math.PI*2;while(dh<-Math.PI)dh+=Math.PI*2;
+ r.heading+=clamp(dh,-1.35*dt*(r.speed>14?.62:1),1.35*dt*(r.speed>14?.62:1));
+ /* target speed: slow for sharp turns, rubber-band gently vs player */
+ const nxt=RACE.cps[(race.rivalCp+1)%RACE.cps.length];
+ const turn=Math.abs(Math.atan2(nxt.x-t.x,nxt.z-t.z)-wantH);
+ let cruise=turn>1.1?11.5:turn>.45?14.5:19;
+ const pc=driving.car;
+ if(pc){const gap=raceProgress(race.lap,race.cp,pc.g.position.x,pc.g.position.z)
+   -raceProgress(race.rivalLap,race.rivalCp,r.g.position.x,r.g.position.z);
+  cruise+=clamp(gap*1.1,-2.6,2.6)}            // catch-up, never teleport
+ cruise=clamp(cruise,9.5,20.5);
+ /* don't ram the player: brake + offset if he's right ahead */
+ let brake=false;
+ if(pc){const ox=pc.g.position.x-r.g.position.x,oz=pc.g.position.z-r.g.position.z;
+  const fx=Math.sin(r.heading),fz=Math.cos(r.heading);
+  const fwd=ox*fx+oz*fz,side=ox*fz-oz*fx;
+  if(fwd>0&&fwd<8&&Math.abs(side)<2.1){brake=r.speed>7;
+   r.heading+= (side>0?-1:1)*.55*dt}}
+ r.speed=damp(r.speed,brake?Math.min(r.speed,7):cruise,brake?3:1.15,dt);
+ const fx=Math.sin(r.heading),fz=Math.cos(r.heading);
+ r.g.position.x+=fx*r.speed*dt;r.g.position.z+=fz*r.speed*dt;
+ /* building collision, same front/rear circles as player driving */
+ for(const off of[1.55,-1.55]){
+  const pt={x:r.g.position.x+fx*off,z:r.g.position.z+fz*off};
+  const ox=pt.x,oz=pt.z;resolveCollisions(pt,1.02);
+  if(pt.x!==ox||pt.z!==oz){r.g.position.x+=pt.x-ox;r.g.position.z+=pt.z-oz;
+   r.speed*=.55}}
+ r.g.rotation.y=r.heading;
+ if(r.g.userData.wheels)for(const w of r.g.userData.wheels)w.rotation.x+=r.speed*dt/.34;
+ if(r.g.userData.bl)r.g.userData.bl.emissiveIntensity=brake?2.2:.35;
+}
+
+/* ---------- race flow ---------- */
+function raceCanStart(){
+ return !race.active&&typeof driving!=='undefined'&&driving.car&&
+  raceDist(driving.car.g.position.x,driving.car.g.position.z,
+   RACE.start.x,RACE.start.z)<RACE.start.r&&
+  Math.hypot(driving.car.vx,driving.car.vz)<3.5;
+}
+function raceStart(){
+ if(race.active)return false;
+ if(!driving.car){say('','You need a car for the street race. Gantry’s on Milkstone Road.');return false}
+ if(S.cash<RACE.entry){say(RACE.rivalName,'£'+RACE.entry+' entry, no credit. Come back when you’ve got it.');return false}
+ S.cash-=RACE.entry;S.raceEntered=(S.raceEntered||0)+1;
+ if(typeof updateMissionHUD==='function')updateMissionHUD();
+ const pc=driving.car;
+ pc.g.position.set(RACE.grid.x,0,RACE.grid.z);
+ pc.heading=RACE.grid.heading;pc.vx=pc.vz=0;pc.steer=0;pc.g.rotation.y=pc.heading;
+ player.pos.set(RACE.grid.x,0,RACE.grid.z);
+ racePlaceRival();
+ Object.assign(race,{active:true,phase:'countdown',count:3.6,time:0,lap:1,cp:0,
+  lapStart:0,lapTimes:[],bestLap:0,wrongT:0,wrong:false,finished:false,
+  rivalCp:0,rivalLap:1,rivalDone:false,rivalTime:0,finishGrace:0});
+ raceHudShow(true);
+ if(typeof cpAddHeat==='function')cpAddHeat(.6,'street racing');
+ say(RACE.rivalName,'Two laps. Bridges, Milkstone, Moss Street. Winner takes £'+RACE.prize+'.');
+ saveGame(true);
+ return true;
+}
+function raceEnd(reason){
+ if(!race.active)return;
+ race.active=false;race.phase='idle';
+ raceHudShow(false);
+ if(raceRing)raceRing.visible=false;
+ if(raceBeam)raceBeam.visible=false;
+ if(raceArrow3d)raceArrow3d.visible=false;
+ if(race.rival)race.rival.g.visible=false;
+ if(reason==='abandon')say(RACE.rivalName,'Walking away? Entry fee stays with me.');
+ saveGame(true);
+}
+function raceFinish(){
+ race.finished=true;
+ const total=race.time,won=!race.rivalDone||total<race.rivalTime;
+ const board=raceBoard();
+ board.push({t:Math.round(total*10)/10,day:S.day,won:won?1:0});
+ board.sort((a,b)=>a.t-b.t);S.raceBoard=board.slice(0,5);
+ if(won){S.raceWins=(S.raceWins||0)+1;
+  reward(RACE.prize,10,'You win the Milkstone street race in '+raceFmt(total)+
+   ' — best lap '+raceFmt(race.bestLap))}
+ else reward(0,3,RACE.rivalName+' takes it in '+raceFmt(race.rivalTime)+
+  '. You clocked '+raceFmt(total)+' — best lap '+raceFmt(race.bestLap));
+ const top=S.raceBoard[0];
+ if(top&&Math.abs(top.t-total)<.05)say('','New leaderboard best: '+raceFmt(top.t)+'.');
+ raceEnd('finish');
+}
+function raceResetToCp(){
+ if(!race.active||race.phase!=='racing'||!driving.car)return;
+ const prev=RACE.cps[(race.cp+RACE.cps.length-1)%RACE.cps.length];
+ const t=RACE.cps[race.cp],pc=driving.car;
+ pc.g.position.set(prev.x,0,prev.z);
+ pc.heading=Math.atan2(t.x-prev.x,t.z-prev.z);
+ pc.vx=pc.vz=0;pc.steer=0;pc.g.rotation.y=pc.heading;
+ race.time+=3; /* time penalty, keeps it honest */
+ say('','Back to the last checkpoint. +3s.');
+}
+addEventListener('keydown',e=>{
+ if(race.active&&e.code==='KeyR'&&!e.repeat)raceResetToCp()});
+
+/* ---------- per-frame update ---------- */
+function updateRaces(dt){
+ if(!race.active)return;
+ const pc=driving.car;
+ if(!pc){raceEnd('abandon');return}          // got out = forfeit
+ if(race.phase==='countdown'){
+  race.count-=dt;
+  pc.g.position.set(RACE.grid.x,0,RACE.grid.z);
+  pc.heading=RACE.grid.heading;pc.vx=pc.vz=0;pc.g.rotation.y=pc.heading;
+  player.pos.set(RACE.grid.x,0,RACE.grid.z);
+  if(raceCountEl){raceCountEl.style.display='block';
+   raceCountEl.textContent=race.count>0.6?String(Math.ceil(race.count-0.6)):'GO!'}
+  if(race.count<=0){race.phase='racing';race.time=0;race.lapStart=0;
+   if(raceCountEl)setTimeout(()=>raceCountEl.style.display='none',650)}
+  raceDrawHud(pc);return;
+ }
+ race.time+=dt;
+ raceUpdateRival(dt);
+ /* player checkpoint */
+ const t=RACE.cps[race.cp];
+ const d=raceDist(pc.g.position.x,pc.g.position.z,t.x,t.z);
+ if(d<t.r){
+  race.cp++;race.wrong=false;race.wrongT=0;
+  if(race.cp>=RACE.cps.length){
+   race.cp=0;
+   const lapT=race.time-race.lapStart;race.lapTimes.push(lapT);
+   if(!race.bestLap||lapT<race.bestLap)race.bestLap=lapT;
+   race.lapStart=race.time;race.lap++;
+   if(race.lap>RACE.laps){raceFinish();return}
+   say('','Lap '+race.lap+' of '+RACE.laps+' — last lap '+raceFmt(lapT)+
+    (race.rivalDone?'':'. '+(raceLeading()?'You’re ahead of '+RACE.rivalName+'.'
+     :RACE.rivalName+' is ahead.')));
+  }else if(race.cp===4)say('','Halfway round — Bridge 2, mind the parapets.');
+ }
+ /* wrong-way: heading away from checkpoint at speed, sustained */
+ const sp=Math.hypot(pc.vx,pc.vz);
+ if(sp>4&&d>14){
+  const dot=(pc.vx*(t.x-pc.g.position.x)+pc.vz*(t.z-pc.g.position.z))/(sp*d);
+  race.wrongT=dot<-.45?race.wrongT+dt:0;
+  race.wrong=race.wrongT>1.1;
+ }else{race.wrongT=0;race.wrong=false}
+ /* rival already home: grace period to finish, then DNF */
+ if(race.rivalDone){race.finishGrace-=dt;
+  if(race.finishGrace<=0){say(RACE.rivalName,'Race is done. Entry fee’s mine.');
+   reward(0,2,'DNF — '+RACE.rivalName+' won in '+raceFmt(race.rivalTime));
+   raceEnd('dnf');return}}
+ /* checkpoint visuals + guide arrow over the car */
+ const nt=RACE.cps[race.cp];
+ if(raceRing){raceRing.visible=true;
+  raceRing.position.set(nt.x,.35+Math.sin(performance.now()/280)*.12,nt.z)}
+ if(raceBeam){raceBeam.visible=true;raceBeam.position.set(nt.x,8,nt.z)}
+ if(raceArrow3d){raceArrow3d.visible=true;
+  raceArrow3d.position.set(pc.g.position.x,2.6,pc.g.position.z);
+  raceArrow3d.rotation.set(Math.PI/2,0,0);
+  raceArrow3d.rotation.z=0;
+  raceArrow3d.rotation.y=Math.atan2(nt.x-pc.g.position.x,nt.z-pc.g.position.z);
+  raceArrow3d.rotateX(Math.PI/2)}
+ raceDrawHud(pc);
+}
+function raceLeading(){
+ const pc=driving.car;if(!pc||!race.rival)return true;
+ return raceProgress(race.lap,race.cp,pc.g.position.x,pc.g.position.z)>=
+  raceProgress(race.rivalLap,race.rivalCp,race.rival.g.position.x,race.rival.g.position.z);
+}
+function raceDrawHud(pc){
+ if(!raceHud)return;
+ const t=RACE.cps[race.cp];
+ const d=Math.round(raceDist(pc.g.position.x,pc.g.position.z,t.x,t.z));
+ /* arrow relative to camera yaw — the mobile checkpoint arrow */
+ const bearing=Math.atan2(t.x-pc.g.position.x,t.z-pc.g.position.z);
+ const rel=(typeof yaw!=='undefined')?bearing-(yaw+Math.PI):bearing;
+ const deg=Math.round(rel*180/Math.PI);
+ raceHud.innerHTML=
+  '<span style="display:inline-block;transform:rotate('+deg+'deg);color:#d5f36a;font-size:17px">▲</span> '+
+  (raceLeading()?'1st':'2nd')+' · Lap '+Math.min(race.lap,RACE.laps)+'/'+RACE.laps+
+  ' · '+raceFmt(race.time)+'<br>'+
+  '<span style="font-weight:600;font-size:12px;opacity:.92">'+
+  (race.phase==='countdown'?'On the grid — Milkstone Street Race':
+   race.wrong?'<span style="color:#ff7a6b">WRONG WAY</span>':
+   'Next: '+t.name+' · '+d+'m'+
+   (race.bestLap?' · best lap '+raceFmt(race.bestLap):''))+'</span>';
+}
+
+/* ---------- entry prompt: wrap findNear/interact (chain outermost) ---------- */
+const racePrevFindNear=(typeof findNear==='function')?findNear:null;
+if(racePrevFindNear)findNear=function(){
+ racePrevFindNear();
+ if(raceCanStart()){
+  near={kind:'race',label:'Street race v '+RACE.rivalName+' — £'+RACE.entry+
+   ' entry, winner £'+RACE.prize};
+  const el=$('prompt');
+  el.innerHTML='<b>'+(document.body.classList.contains('touch')?'EXIT':'E')+
+   '</b> · '+near.label;
+  el.style.opacity=1;
+ }
+};
+const racePrevInteract=(typeof interact==='function')?interact:null;
+if(racePrevInteract)interact=function(){
+ if(near&&near.kind==='race'){raceStart();return}
+ racePrevInteract();
+};
+
+/* ---------- QA hooks ---------- */
+window.__ATR_RACES={
+ state:()=>({active:race.active,phase:race.phase,lap:race.lap,cp:race.cp,
+  time:race.time,bestLap:race.bestLap,lapTimes:race.lapTimes.slice(),
+  rivalLap:race.rivalLap,rivalCp:race.rivalCp,rivalDone:race.rivalDone,
+  leading:raceLeading(),board:raceBoard().slice(),
+  wins:S.raceWins||0,entered:S.raceEntered||0}),
+ start:()=>raceStart(),
+ abandon:()=>raceEnd('abandon'),
+ skipCp:()=>{if(race.active&&driving.car){const t=RACE.cps[race.cp];
+   driving.car.g.position.set(t.x,0,t.z)}return race.cp},
+ reset:()=>raceResetToCp(),
+};
+
 /* ---------- movement & camera ---------- */
 function movePlayer(dt){if(driving.car){driveStep(dt);return}let f=(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
  let s=(keys.KeyD||keys.ArrowRight?1:0)-(keys.KeyA||keys.ArrowLeft?1:0);
@@ -11461,6 +13685,299 @@ const sfx=(()=>{
 })();
 const updateSound=dt=>sfx.update(dt);
 if(typeof module!=='undefined'&&module.exports)module.exports=sfx;
+
+/* =====================================================================
+   AFTER THE REIGN v0.8 — original generated music (no audio files,
+   no samples, no copyrighted material: every note below is composed
+   in this file as chord data + seeded generative melody).
+
+   WHAT IT DOES
+   - On foot: a quiet northern indie/lo-fi score — detuned chord pads,
+     soft sub bass, sparse plucked melody, brushed drums only when
+     things heat up. It sits UNDER the town hum/rain from atr.js and
+     sound-v06.js, it does not replace them.
+   - In a car: the radio. Three original stations, G cycles them
+     (plus OFF): Milkstone FM (lo-fi indie), Pennine Soul (soul/funk),
+     Estate FM (UK garage-flavoured instrumental). Station choice and
+     volume persist in localStorage.
+   - Intensity follows context, smoothed so it never jumps:
+       explore 0.35 · driving 0.65 · +0.12 per police heat star
+       (cap 1) · night (S.time 21:00-06:00) pulls it down and slows
+       the tempo ~6%, pads get longer, drums thin out.
+     Heat >= 2 adds a tension layer: denser drums, 8th-note bass,
+     filter opens, a quiet tritone string pad under the chords.
+   - Respects the existing SOUND ON/OFF toggle: routes through the
+     same AudioContext (audio.ctx, suspended by the button) and also
+     checks audio.on / window.soundOn before scheduling.
+
+   INTEGRATION (2 edits)
+   1) build.py: add the __MUSIC__ marker -> "music-v08.js" to the
+      splice list and put that marker in atr.js after the __SOUND__
+      splice point (i.e. after the soundBtn listener). Order vs
+      sound-v06 does not matter; both only read audio.ctx lazily.
+   2) loop(), beside updateSound(dt):
+          if(typeof updateMusic==='function')updateMusic(dt);
+      That alone drives score/radio/intensity. The scheduler runs
+      off ctx.currentTime with 0.18s lookahead, so a dropped frame
+      never makes the music stutter or drift.
+
+   VOLUME CONTROLS HOOK (for settings-v07 or any panel)
+       music.setVolume(0..1)   music.getVolume()
+       music.setMuted(bool)    music.isMuted()
+       music.setStation(0|1|2|'off')  music.getStation() -> {id,name}
+       music.cycleStation()    music.setIntensity(x|null) // null=auto
+   All persist immediately. QA: window.__ATR_MUSIC.state()
+   ===================================================================== */
+const music=(()=>{
+ const LS_KEY='afterTheReign_music_v1';
+ const CFG={
+  master:.5,            // default music volume (user-adjustable)
+  lookahead:.18,        // seconds of notes scheduled ahead
+  padLevel:.16,bassLevel:.30,pluckLevel:.20,drumLevel:.5,
+ };
+ /* ---- original compositions: chord = root midi + intervals ----
+    Progressions written for this game; melody is seeded-generative
+    over each chord's scale tones, so it never quotes anything. */
+ const STATIONS=[
+  {id:'milkstone',name:'Milkstone FM',genre:'lo-fi indie',bpm:78,swing:.14,
+   vinyl:.012,cutoff:1400,drumStyle:'brush',
+   chords:[{root:45,notes:[0,3,7,11,14]},{root:41,notes:[0,4,7,11,14]},
+           {root:48,notes:[0,4,7,11,14]},{root:43,notes:[0,4,7,9,14]}]},   // Am9 Fmaj9 Cmaj9 G6
+  {id:'pennine',name:'Pennine Soul',genre:'soul / funk',bpm:96,swing:.08,
+   vinyl:.004,cutoff:2600,drumStyle:'funk',
+   chords:[{root:50,notes:[0,3,7,10,14]},{root:43,notes:[0,4,7,10,16]},
+           {root:48,notes:[0,4,7,11,14]},{root:45,notes:[0,3,7,10,14]}]},  // Dm9 G13 Cmaj9 Am9
+  {id:'estate',name:'Estate FM',genre:'UK garage',bpm:132,swing:.06,
+   vinyl:0,cutoff:3400,drumStyle:'garage',
+   chords:[{root:42,notes:[0,3,7,11,14]},{root:50,notes:[0,4,7,11,14]},
+           {root:47,notes:[0,3,7,11,14]},{root:40,notes:[0,4,7,10,14]}]},  // F#m9 Dmaj9 Bm9 E9
+ ];
+ const SCORE={id:'score',name:'Town score',genre:'ambient indie',bpm:72,
+  swing:.1,vinyl:.006,cutoff:1100,drumStyle:'brush',
+  chords:[{root:50,notes:[0,3,7,11,14]},{root:46,notes:[0,4,7,11,14]},
+          {root:41,notes:[0,4,7,11,14]},{root:45,notes:[0,4,7,10,14]}]};   // Dm9 Bbmaj9 Fmaj9 A9
+
+ let ctx=null,master=null,filter=null,noiseBuf=null,vinylGain=null,built=false;
+ let volume=CFG.master,muted=false,stationIdx=0;      // 0..2, -1 = radio off
+ let intensity=.35,intensityTarget=.35,intensityOverride=null;
+ let step=0,nextStepTime=0,bar=0,lastDriving=false,heat=0,night=false;
+ let rngState=1234567;
+ try{const saved=JSON.parse(localStorage.getItem(LS_KEY)||'null');
+  if(saved){if(typeof saved.volume==='number')volume=Math.max(0,Math.min(1,saved.volume));
+   if(typeof saved.muted==='boolean')muted=saved.muted;
+   if(typeof saved.station==='number')stationIdx=Math.max(-1,Math.min(2,saved.station|0));}
+ }catch(e){}
+ function persist(){try{localStorage.setItem(LS_KEY,
+  JSON.stringify({volume,muted,station:stationIdx}))}catch(e){}}
+ function rnd(){rngState=(rngState*1103515245+12345)&0x7fffffff;return rngState/0x7fffffff}
+ const clampM=(v,a,b)=>Math.max(a,Math.min(b,v));
+ const mtof=m=>440*Math.pow(2,(m-69)/12);
+ function enabled(){
+  if(typeof audio==='undefined'||!audio.ctx)return false;
+  if(audio.on===false)return false;
+  if(typeof window!=='undefined'&&window.soundOn===false)return false;
+  return true;
+ }
+ function build(){
+  if(built||typeof audio==='undefined'||!audio.ctx)return built;
+  ctx=audio.ctx;
+  const comp=ctx.createDynamicsCompressor();
+  comp.threshold.value=-20;comp.ratio.value=5;comp.connect(ctx.destination);
+  master=ctx.createGain();master.gain.value=muted?0:volume;master.connect(comp);
+  filter=ctx.createBiquadFilter();filter.type='lowpass';
+  filter.frequency.value=1400;filter.Q.value=.4;filter.connect(master);
+  const len=ctx.sampleRate*2;noiseBuf=ctx.createBuffer(1,len,ctx.sampleRate);
+  const d=noiseBuf.getChannelData(0);
+  for(let i=0;i<len;i++)d[i]=Math.random()*2-1;
+  /* vinyl crackle: looped noise, sparse pops via slow random LFO-ish gain */
+  const vs=ctx.createBufferSource();vs.buffer=noiseBuf;vs.loop=true;vs.playbackRate.value=.7;
+  const vf=ctx.createBiquadFilter();vf.type='highpass';vf.frequency.value=3800;
+  vinylGain=ctx.createGain();vinylGain.gain.value=0;
+  vs.connect(vf).connect(vinylGain).connect(master);vs.start();
+  nextStepTime=ctx.currentTime+.1;built=true;return true;
+ }
+ function env(g,t,peak,attack,decay){
+  g.gain.setValueAtTime(0,t);
+  g.gain.linearRampToValueAtTime(peak,t+attack);
+  g.gain.exponentialRampToValueAtTime(.0001,t+attack+decay);
+ }
+ function tone(type,freq,t,dur,peak,dest,detune){
+  const o=ctx.createOscillator();o.type=type;o.frequency.value=freq;
+  if(detune)o.detune.value=detune;
+  const g=ctx.createGain();env(g,t,peak,Math.min(.01,dur*.2),dur);
+  o.connect(g).connect(dest||filter);o.start(t);o.stop(t+dur+.1);
+  o.onended=()=>{try{g.disconnect()}catch(e){}};
+ }
+ function padChord(chord,t,barDur,level){
+  for(const iv of chord.notes){
+   const f=mtof(chord.root+12+iv);
+   for(const det of[-6,5]){
+    const o=ctx.createOscillator();o.type='triangle';o.frequency.value=f;o.detune.value=det;
+    const g=ctx.createGain();
+    g.gain.setValueAtTime(0,t);
+    g.gain.linearRampToValueAtTime(level/Math.max(3,chord.notes.length),t+barDur*.35);
+    g.gain.setValueAtTime(level/Math.max(3,chord.notes.length),t+barDur*.75);
+    g.gain.linearRampToValueAtTime(0,t+barDur*1.05);
+    o.connect(g).connect(filter);o.start(t);o.stop(t+barDur*1.1);
+    o.onended=()=>{try{g.disconnect()}catch(e){}};
+   }
+  }
+ }
+ function bassNote(midi,t,dur,peak){
+  tone('sine',mtof(midi),t,dur,peak);
+  tone('triangle',mtof(midi),t,dur*.7,peak*.35);
+ }
+ function noiseHit(t,dur,peak,type,freq,q){
+  const s=ctx.createBufferSource();s.buffer=noiseBuf;
+  s.playbackRate.value=.9+rnd()*.2;
+  const f=ctx.createBiquadFilter();f.type=type;f.frequency.value=freq;f.Q.value=q||.8;
+  const g=ctx.createGain();env(g,t,peak,.002,dur);
+  s.connect(f).connect(g).connect(master);s.start(t);s.stop(t+dur+.05);
+  s.onended=()=>{try{g.disconnect()}catch(e){}};
+ }
+ function kick(t,peak){
+  const o=ctx.createOscillator();o.type='sine';
+  o.frequency.setValueAtTime(130,t);
+  o.frequency.exponentialRampToValueAtTime(42,t+.11);
+  const g=ctx.createGain();env(g,t,peak,.003,.16);
+  o.connect(g).connect(master);o.start(t);o.stop(t+.25);
+  o.onended=()=>{try{g.disconnect()}catch(e){}};
+ }
+ function currentStation(drivingNow){
+  if(!drivingNow)return SCORE;
+  return stationIdx<0?null:STATIONS[stationIdx];
+ }
+ function scheduleStep(st,t,station,stepDur){
+  const chord=station.chords[bar%station.chords.length];
+  const barDur=stepDur*16;
+  const inten=intensity;
+  if(st===0){ /* bar start: pad + vinyl level + tension layer */
+   padChord(chord,t,barDur,CFG.padLevel*(.55+.65*inten)*(night?1.15:1));
+   if(heat>=2&&inten>.55){ /* quiet tritone strings under the chord */
+    tone('sawtooth',mtof(chord.root+18),t,barDur,CFG.padLevel*.14);
+    tone('sawtooth',mtof(chord.root+25),t,barDur,CFG.padLevel*.09);
+   }
+   if(vinylGain)vinylGain.gain.setTargetAtTime(
+    station.vinyl*(night?1.6:1),t,.4);
+   if(filter)filter.frequency.setTargetAtTime(
+    station.cutoff*(night?.65:1)*(0.75+.6*inten),t,.3);
+  }
+  /* bass: root on 1, fifth/octave movement as intensity rises */
+  const bassPat=station.drumStyle==='funk'?[0,-1,-1,0,-1,-1,7,-1,-1,0,-1,10,-1,-1,7,-1]
+    :station.drumStyle==='garage'?[0,-1,-1,-1,-1,-1,0,-1,-1,-1,3,-1,-1,-1,-1,-1]
+    :[0,-1,-1,-1,-1,-1,-1,-1,7,-1,-1,-1,-1,-1,-1,-1];
+  let bv=bassPat[st];
+  if(heat>=2&&st%2===0&&bv<0)bv=0;                    // driving 8ths under pressure
+  if(bv>=0&&(inten>.22||st===0))
+   bassNote(chord.root+bv,t,stepDur*3.2,CFG.bassLevel*(.5+.7*inten));
+  /* drums by style + intensity (score stays drumless while calm) */
+  const dl=CFG.drumLevel*(.35+.75*inten);
+  if(station.drumStyle==='brush'){
+   if(inten>.45){if(st===0||st===8)kick(t,dl*.5);
+    if(st===4||st===12)noiseHit(t,.09,dl*.16,'bandpass',1900,1);
+    if(st%4===2)noiseHit(t,.03,dl*.07,'highpass',7000,.7);}
+  }else if(station.drumStyle==='funk'){
+   if(st===0||st===7||st===8)kick(t,dl*.8);
+   if(st===4||st===12)noiseHit(t,.11,dl*.34,'bandpass',1800,1);
+   if(st%2===0)noiseHit(t,.025,dl*(st%4===2?.16:.09),'highpass',8000,.7);
+   if(inten>.7&&st===14)noiseHit(t,.05,dl*.12,'bandpass',2400,1);
+  }else{ /* garage 2-step */
+   if(st===0||st===10)kick(t,dl*.9);
+   if(st===4||st===12)noiseHit(t,.09,dl*.3,'bandpass',2000,1);
+   if(st%2===1)noiseHit(t,.02,dl*.11,'highpass',9000,.7);
+   if(inten>.65&&(st===3||st===11))noiseHit(t,.03,dl*.09,'highpass',7500,.7);
+  }
+  /* generative pluck melody over chord tones (+9th/11th colour) */
+  const melChance=station===SCORE?.10+.22*inten:.16+.3*inten;
+  if(st%2===0&&rnd()<melChance){
+   const tones=chord.notes.concat([19,21]);
+   const iv=tones[Math.floor(rnd()*tones.length)];
+   const f=mtof(chord.root+24+iv);
+   tone(station.drumStyle==='funk'?'sine':'triangle',f,t,stepDur*3.5,
+        CFG.pluckLevel*(.45+.65*inten));
+   if(rnd()<.3)tone('sine',f*2,t,stepDur*2,CFG.pluckLevel*.25);
+  }
+ }
+ function readContext(){
+  const drivingNow=(typeof driving!=='undefined'&&!!driving.car);
+  heat=0;
+  if(typeof cp!=='undefined'&&cp&&typeof cp.heat==='number')heat=cp.heat;
+  const hr=(typeof S!=='undefined'&&typeof S.time==='number')?S.time:12;
+  night=(hr>=21||hr<6);
+  let target=drivingNow?.65:.35;
+  target+=Math.min(.45,heat*.12);
+  if(night)target-=.15;
+  if(typeof toastTimer!=='undefined'&&toastTimer>0)target-=.08; // duck under dialogue
+  intensityTarget=intensityOverride!==null?intensityOverride:clampM(target,.12,1);
+  return drivingNow;
+ }
+ function update(dt){
+  const drivingNow=readContext();
+  intensity+=(intensityTarget-intensity)*Math.min(1,dt*.7);
+  if(drivingNow&&!lastDriving&&stationIdx>=0&&typeof say==='function')
+   say('',STATIONS[stationIdx].name+' — '+STATIONS[stationIdx].genre+'. G for radio.');
+  lastDriving=drivingNow;
+  if(!enabled()||muted||volume<=0){if(built&&vinylGain)vinylGain.gain.value=0;return}
+  if(!build())return;
+  const station=currentStation(drivingNow);
+  if(!station){if(vinylGain)vinylGain.gain.setTargetAtTime(0,ctx.currentTime,.2);
+   nextStepTime=Math.max(nextStepTime,ctx.currentTime+.05);return}
+  if(nextStepTime<ctx.currentTime-.25){nextStepTime=ctx.currentTime+.05;step=0}
+  const bpm=station.bpm*(night?.94:1)*(1+Math.max(0,heat-1)*.015);
+  const stepDur=60/bpm/4;
+  while(nextStepTime<ctx.currentTime+CFG.lookahead){
+   const swing=(step%2===1)?stepDur*station.swing:0;
+   scheduleStep(step,nextStepTime+swing,station,stepDur);
+   nextStepTime+=stepDur;step++;
+   if(step>=16){step=0;bar++}
+  }
+ }
+ /* G cycles the radio while driving (free key: combat uses F/J/R/C) */
+ if(typeof window!=='undefined'&&window.addEventListener){
+  window.addEventListener('keydown',e=>{
+   if(e.code!=='KeyG'||e.repeat)return;
+   if(typeof driving==='undefined'||!driving.car)return;
+   api.cycleStation();
+  });
+ }
+ const api={
+  update,
+  setVolume(v){volume=clampM(+v||0,0,1);persist();
+   if(master&&ctx)master.gain.setTargetAtTime(muted?0:volume,ctx.currentTime,.05);
+   return volume},
+  getVolume(){return volume},
+  setMuted(m){muted=!!m;persist();
+   if(master&&ctx)master.gain.setTargetAtTime(muted?0:volume,ctx.currentTime,.05);
+   return muted},
+  isMuted(){return muted},
+  setStation(s){
+   if(s==='off'||s===null)stationIdx=-1;
+   else if(typeof s==='string'){const i=STATIONS.findIndex(x=>x.id===s);
+    if(i>=0)stationIdx=i}
+   else stationIdx=clampM(s|0,-1,STATIONS.length-1);
+   persist();step=0;bar=0;rngState=987654;
+   if(ctx)nextStepTime=Math.max(nextStepTime,ctx.currentTime+.03);
+   return api.getStation()},
+  getStation(){return stationIdx<0?{id:'off',name:'Radio off',genre:''}
+   :{id:STATIONS[stationIdx].id,name:STATIONS[stationIdx].name,
+     genre:STATIONS[stationIdx].genre}},
+  cycleStation(){
+   stationIdx=stationIdx>=STATIONS.length-1?-1:stationIdx+1;
+   persist();step=0;bar=0;rngState=987654;
+   if(ctx)nextStepTime=Math.max(nextStepTime,ctx.currentTime+.03);
+   const st=api.getStation();
+   if(typeof say==='function')say('',st.id==='off'?'Radio off.':st.name+' — '+st.genre);
+   return st},
+  setIntensity(x){intensityOverride=(x===null||x===undefined)?null:clampM(+x||0,0,1);
+   return intensityOverride},
+  state(){return{built,volume,muted,station:api.getStation(),
+   intensity:+intensity.toFixed(3),intensityTarget:+intensityTarget.toFixed(3),
+   heat,night,driving:lastDriving,bar,step}},
+ };
+ if(typeof window!=='undefined')window.__ATR_MUSIC=api;
+ return api;
+})();
+const updateMusic=dt=>music.update(dt);
 
  $('soundBtn').textContent=audio.on?'SOUND ON':'SOUND OFF';
  if(audio.ctx)audio.on?audio.ctx.resume():audio.ctx.suspend()});
@@ -12086,6 +14603,10 @@ function loop(){requestAnimationFrame(loop);
   if(typeof updateSound==='function')updateSound(dt);
   if(typeof updateGFX==='function')updateGFX(dt);
   if(typeof updateTrafficV07==='function')updateTrafficV07(dt);
+  if(typeof updateTrafficLights==='function')updateTrafficLights(dt);
+  if(typeof updateMusic==='function')updateMusic(dt);
+  if(typeof updateEncounters==='function')updateEncounters(dt);
+  if(typeof updateRaces==='function')updateRaces(dt);
   if(typeof updateProperty==='function')updateProperty(dt);findNear();
   const o=objectiveTarget();marker.position.set(o.x,Math.sin(elapsedT*2.4)*.25,o.z);
   orb.rotation.y+=dt*2;
@@ -12408,6 +14929,483 @@ window.__ATR_SETTINGS={
  open:()=>setOpen(true),close:()=>setOpen(false),
  defaults:{...DEFAULTS},key:KEY,
 };
+})();
+
+/* ============================================================================
+   AFTER THE REIGN v0.8 — in-game phone (paste-ready, self-injecting)
+   ----------------------------------------------------------------------------
+   PASTE POINT: end of dev/atr.js, after the SETTINGS marker (needs S,
+   say, saveGame, npcs, player, objectiveTarget, placeName, keys; renderer /
+   scene / camera only for the camera app, all guarded). In build.py add a
+   marker tuple mapping the PHONE marker comment to "phone-v08.js", and put
+   that marker after the SETTINGS marker in atr.js. No template edit:
+   phone button, panel and photo-mode bar inject themselves.
+
+   Controls:
+     Tab          open / close phone        Esc   close (or leave photo mode)
+     tap 📱 icon  open / close              1–5   switch app while open
+   Opening exits pointer lock and clears `keys` so you don't keep walking;
+   closing does not re-lock (browser restriction) — click the game once.
+
+   Apps:
+     Contacts  the 10 named regulars with live distance/place. Call = short
+               ringing state then a chat using their own ambient lines;
+               Mo / Gaz / Leanne also get "Ask for work", which points the
+               repeatable-job marker at their job (once the First Week /
+               intro chain is done — before that they tell you to finish
+               what's on, so missions can never be skipped by phone).
+     Messages  threaded log. Every named say() (Mo, Leanne, Landlord, …)
+               is captured automatically by wrapping say(); seeded with a
+               welcome thread from Mo, Leanne and the Landlord. Unread
+               badge on the phone icon; opening Messages marks read.
+               Quick-reply chips get a reply back from that contact.
+     Bank      balance (S.cash), rep, and a transaction log. reward() is
+               wrapped for labelled credits; any other cash change (shops,
+               rent, fines, repairs…) is caught by a saveGame() wrapper
+               diffing S.cash, so nothing moves money unlogged.
+     Camera    photo mode: hides the HUD behind a viewfinder frame, shutter
+               renders one frame and downloads a PNG
+               (after-the-reign-day<N>-<HHMM>.png). Works without
+               preserveDrawingBuffer by rendering immediately before
+               capture in the same task. Gallery keeps a count + last
+               thumbnail in memory only (never in the save — no bloat).
+     Notes     current objective (live from objectiveTarget + mission HUD)
+               plus a free-text notebook, saved as you type.
+
+   STATE / SAVE: everything durable lives in S.phone {msgs, txns, notes,
+   unread, seeded, photos, lastCash}, so the existing saveGame() ({...S})
+   persists it with no save-format change; defaults merge lazily on first
+   use, so old saves just gain a phone. Logs are capped (msgs 80, txns 60).
+
+   OPTIONAL LOOP HOOK: none required (a 1s interval refreshes the clock /
+   distances while open). If preferred, call updatePhone(dt) from loop()
+   and the interval still harmlessly coexists.
+   OPTIONAL HELP TEXT: add "<b>TAB</b> Phone" to #help in template.html.
+
+   QA hooks: window.__ATR_PHONE.open()/close()/toggle()/isOpen()/app(name)/
+   call(id)/msg(from,text)/txn(amount,label)/snap()/state()
+   ============================================================================ */
+(function(){
+'use strict';
+
+/* ---------- tunables ---------- */
+const PH={
+ contacts:['mo','leanne','gaz','priya','danny','ruth','samira','colin','sunny','chiko'],
+ jobByContact:{mo:0,gaz:2,leanne:3},   // index into atr.js JOBS
+ maxMsgs:80,maxTxns:60,
+ ringMs:1200,lineMs:2600,
+};
+const JOB_GIVERS={mo:'Mo',gaz:'Gaz',leanne:'Leanne'};
+
+/* ---------- state (S.phone, defaults merged — old saves gain a phone) ---------- */
+function phState(){
+ if(!S.phone||typeof S.phone!=='object')S.phone={};
+ const p=S.phone,d={msgs:[],txns:[],notes:'',unread:0,seeded:false,photos:0,
+  lastCash:(typeof S.cash==='number'?S.cash:0)};
+ for(const k in d)if(p[k]===undefined)p[k]=d[k];
+ if(!Array.isArray(p.msgs))p.msgs=[];
+ if(!Array.isArray(p.txns))p.txns=[];
+ if(!p.seeded){p.seeded=true;
+  seedMsg('Mo','New number, this. Save it — work comes through me first.');
+  seedMsg('Leanne','Hi, it’s Leanne from the pavilion. Pop by the Green when you’re passing.');
+  seedMsg('Landlord','Rent’s weekly, bills fortnightly. Any bother with the room, message me here.');
+  p.unread=3;}
+ return p;
+}
+function stamp(){const h=Math.floor(S.time||9),m=Math.floor(((S.time||9)-h)*60);
+ return 'Day '+(S.day||1)+' · '+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')}
+function seedMsg(from,text){const p=S.phone;
+ p.msgs.push({from,text,at:stamp(),mine:false})}
+function logMsg(from,text,mine){
+ const p=phState();if(!from||!text)return;
+ p.msgs.push({from:String(from),text:String(text),at:stamp(),mine:!!mine});
+ if(p.msgs.length>PH.maxMsgs)p.msgs.splice(0,p.msgs.length-PH.maxMsgs);
+ if(!mine&&!(ui.open&&ui.app==='messages')){p.unread=(p.unread||0)+1;badge()}
+ if(ui.open&&ui.app==='messages')renderMessages();
+}
+function logTxn(amount,label){
+ const p=phState();if(!amount)return;
+ p.txns.push({amount:Math.round(amount),label:String(label||'Cash'),at:stamp(),
+  bal:S.cash});
+ if(p.txns.length>PH.maxTxns)p.txns.splice(0,p.txns.length-PH.maxTxns);
+ p.lastCash=S.cash;
+ if(ui.open&&ui.app==='bank')renderBank();
+}
+
+/* ---------- capture: named say() -> Messages; cash moves -> Bank ---------- */
+let suppressDelta=false;
+if(typeof say==='function'){
+ const origSay=say;
+ say=function(name,text){origSay(name,text);
+  if(name&&text)logMsg(name,text,false)};
+}
+if(typeof reward==='function'){
+ const origReward=reward;
+ reward=function(cash,rep,msg){suppressDelta=true;
+  try{origReward(cash,rep,msg)}finally{suppressDelta=false}
+  if(cash)logTxn(cash,msg||'Reward');else phState().lastCash=S.cash};
+}
+if(typeof saveGame==='function'){
+ const origSave=saveGame;
+ saveGame=function(quiet){
+  const p=phState();
+  if(!suppressDelta&&typeof S.cash==='number'&&S.cash!==p.lastCash)
+   logTxn(S.cash-p.lastCash,S.cash>p.lastCash?'Cash in':'Cash out');
+  p.lastCash=S.cash;
+  return origSave(quiet)};
+}
+
+/* ---------- helpers ---------- */
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',
+ '"':'&quot;',"'":'&#39;'}[c]));
+const npcById=id=>(typeof npcs!=='undefined'?npcs.find(n=>n.id===id):null);
+function distTo(n){if(!n||!n.g||typeof player==='undefined')return null;
+ return Math.round(Math.hypot(player.pos.x-n.g.position.x,
+  player.pos.z-n.g.position.z))}
+function placeOf(n){if(!n||!n.g||typeof placeName!=='function')return'';
+ try{return placeName(n.g.position.x,n.g.position.z)}catch(e){return''}}
+const money=n=>'£'+Math.round(n).toLocaleString('en-GB');
+
+/* ---------- UI injection ---------- */
+const ui={open:false,app:'contacts',call:null,photo:false,lastThumb:null};
+const css=document.createElement('style');
+css.textContent=`
+#phBtn{position:fixed;right:12px;top:46%;z-index:60;width:48px;height:48px;
+ border-radius:50%;border:1px solid rgba(255,255,255,.25);cursor:pointer;
+ background:rgba(16,20,24,.82);color:#fff;font-size:21px;line-height:1;
+ display:flex;align-items:center;justify-content:center;padding:0}
+#phBtn .bdg{position:absolute;top:-4px;right:-4px;min-width:19px;height:19px;
+ border-radius:10px;background:#d64545;color:#fff;font-size:11px;font-weight:700;
+ display:none;align-items:center;justify-content:center;padding:0 5px}
+#phPanel{position:fixed;right:12px;top:50%;transform:translateY(-50%) translateX(24px);
+ z-index:61;width:min(320px,88vw);height:min(560px,86vh);display:none;
+ flex-direction:column;border-radius:26px;overflow:hidden;color:#eef2f0;
+ background:linear-gradient(180deg,#141a1f,#0d1114);
+ border:1px solid rgba(255,255,255,.22);box-shadow:0 18px 50px rgba(0,0,0,.55);
+ font-family:inherit;opacity:0;transition:opacity .16s,transform .16s}
+#phPanel.on{display:flex;opacity:1;transform:translateY(-50%)}
+#phHead{display:flex;align-items:center;gap:8px;padding:12px 14px 8px;
+ border-bottom:1px solid rgba(255,255,255,.1)}
+#phHead b{font-size:15px;letter-spacing:.04em}
+#phHead small{opacity:.65;margin-left:auto;font-size:11px}
+#phClose{background:none;border:0;color:#fff;font-size:17px;cursor:pointer;
+ width:34px;height:34px;border-radius:50%}
+#phBody{flex:1;overflow-y:auto;padding:10px 12px;-webkit-overflow-scrolling:touch}
+#phTabs{display:flex;border-top:1px solid rgba(255,255,255,.1)}
+#phTabs button{flex:1;background:none;border:0;color:#aeb8b2;cursor:pointer;
+ padding:9px 0 11px;font-size:10px;letter-spacing:.05em}
+#phTabs button i{display:block;font-style:normal;font-size:18px;margin-bottom:2px}
+#phTabs button.on{color:#d5f36a}
+.phRow{display:flex;align-items:center;gap:10px;padding:9px 4px;
+ border-bottom:1px solid rgba(255,255,255,.07)}
+.phAv{width:38px;height:38px;border-radius:50%;flex:none;display:flex;
+ align-items:center;justify-content:center;font-weight:800;color:#10151a;
+ background:#d5f36a}
+.phRow .nm{font-weight:700;font-size:14px}
+.phRow .sub{font-size:11px;opacity:.65}
+.phCall{margin-left:auto;background:#2e7d4f;color:#fff;border:0;cursor:pointer;
+ border-radius:16px;padding:8px 13px;font-size:12px;font-weight:700}
+.phWork{background:#31404d}
+.phThread{margin-bottom:14px}
+.phThread h4{margin:6px 0;font-size:12px;letter-spacing:.06em;opacity:.8}
+.phBub{max-width:84%;padding:8px 11px;border-radius:15px;margin:4px 0;
+ font-size:13px;line-height:1.35;background:#222b32;width:fit-content}
+.phBub.me{margin-left:auto;background:#2e7d4f}
+.phBub small{display:block;opacity:.55;font-size:10px;margin-top:3px}
+.phChips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.phChips button{background:#222b32;color:#eef2f0;border:1px solid rgba(255,255,255,.15);
+ border-radius:14px;padding:6px 10px;font-size:11px;cursor:pointer}
+.phBal{font-size:30px;font-weight:800;margin:6px 0 2px}
+.phTxn{display:flex;gap:8px;padding:8px 4px;font-size:13px;
+ border-bottom:1px solid rgba(255,255,255,.07)}
+.phTxn .amt{margin-left:auto;font-weight:700}
+.phTxn .in{color:#8fe388}.phTxn .out{color:#ff9c8a}
+.phTxn small{display:block;opacity:.55;font-size:10px}
+#phNotes{width:100%;min-height:150px;box-sizing:border-box;border-radius:12px;
+ border:1px solid rgba(255,255,255,.15);background:#171e24;color:#eef2f0;
+ padding:10px;font:inherit;font-size:13px;resize:vertical}
+.phObj{background:#1b2a1e;border:1px solid rgba(213,243,106,.35);border-radius:12px;
+ padding:10px 12px;margin-bottom:12px;font-size:13px;line-height:1.4}
+.phObj b{color:#d5f36a;display:block;font-size:11px;letter-spacing:.07em}
+#phCallView{text-align:center;padding-top:26px}
+#phCallView .phAv{width:76px;height:76px;font-size:30px;margin:0 auto 12px}
+#phCallLog{text-align:left;margin-top:16px}
+#phBar{position:fixed;left:0;right:0;bottom:0;z-index:62;display:none;
+ align-items:center;justify-content:center;gap:26px;padding:16px;
+ background:linear-gradient(0deg,rgba(0,0,0,.55),transparent)}
+#phBar.on{display:flex}
+#phShot{width:68px;height:68px;border-radius:50%;border:4px solid #fff;
+ background:rgba(255,255,255,.25);cursor:pointer}
+#phExitPhoto{background:rgba(16,20,24,.85);color:#fff;border:1px solid rgba(255,255,255,.3);
+ border-radius:18px;padding:10px 16px;cursor:pointer;font-weight:700}
+#phFrame{position:fixed;inset:14px;z-index:61;display:none;pointer-events:none;
+ border:1px solid rgba(255,255,255,.35);border-radius:10px}
+#phFrame.on{display:block}
+body.phPhoto #hud{visibility:hidden}
+@media (max-height:500px){#phPanel{height:94vh}#phBtn{top:auto;bottom:118px}}`;
+document.head.appendChild(css);
+
+const btn=document.createElement('button');
+btn.id='phBtn';btn.title='Phone (Tab)';
+btn.innerHTML='📱<span class="bdg" id="phBdg"></span>';
+document.body.appendChild(btn);
+
+const panel=document.createElement('div');
+panel.id='phPanel';
+panel.innerHTML=`
+ <div id="phHead"><b id="phTitle">Phone</b><small id="phClock"></small>
+  <button id="phClose" aria-label="Close phone">✕</button></div>
+ <div id="phBody"></div>
+ <div id="phTabs">
+  <button data-app="contacts"><i>👥</i>Contacts</button>
+  <button data-app="messages"><i>💬</i>Messages</button>
+  <button data-app="bank"><i>🏦</i>Bank</button>
+  <button data-app="camera"><i>📷</i>Camera</button>
+  <button data-app="notes"><i>📝</i>Notes</button>
+ </div>`;
+document.body.appendChild(panel);
+const body=panel.querySelector('#phBody');
+const frame=document.createElement('div');frame.id='phFrame';
+document.body.appendChild(frame);
+const bar=document.createElement('div');bar.id='phBar';
+bar.innerHTML='<button id="phExitPhoto">✕ Done</button>'+
+ '<button id="phShot" aria-label="Take photo"></button><span style="width:74px"></span>';
+document.body.appendChild(bar);
+
+function badge(){const p=phState(),b=document.getElementById('phBdg');
+ if(!b)return;b.textContent=p.unread>9?'9+':p.unread;
+ b.style.display=p.unread>0?'flex':'none'}
+
+/* ---------- apps ---------- */
+const TITLES={contacts:'Contacts',messages:'Messages',bank:'Bank',
+ camera:'Camera',notes:'Notes'};
+function render(){
+ panel.querySelector('#phTitle').textContent=
+  ui.call?('Calling '+ui.call.name):TITLES[ui.app];
+ panel.querySelector('#phClock').textContent=stamp()+
+  (typeof placeName==='function'&&typeof player!=='undefined'
+   ?' · '+placeName(player.pos.x,player.pos.z):'');
+ panel.querySelectorAll('#phTabs button').forEach(b=>
+  b.classList.toggle('on',b.dataset.app===ui.app&&!ui.call));
+ if(ui.call)return renderCall();
+ ({contacts:renderContacts,messages:renderMessages,bank:renderBank,
+   camera:renderCamera,notes:renderNotes})[ui.app]();
+}
+function renderContacts(){
+ body.innerHTML=PH.contacts.map(id=>{
+  const n=npcById(id);if(!n)return'';
+  const d=distTo(n),work=PH.jobByContact[id]!==undefined;
+  return `<div class="phRow"><div class="phAv">${esc(n.name[0])}</div>
+   <div><div class="nm">${esc(n.name)}</div>
+   <div class="sub">${esc(placeOf(n))}${d!==null?' · '+d+'m away':''}</div></div>
+   ${work?`<button class="phCall phWork" data-work="${id}">Work</button>`:''}
+   <button class="phCall" data-call="${id}">Call</button></div>`}).join('')
+  ||'<p>No contacts yet.</p>';
+ body.querySelectorAll('[data-call]').forEach(b=>
+  b.onclick=()=>startCall(b.dataset.call,false));
+ body.querySelectorAll('[data-work]').forEach(b=>
+  b.onclick=()=>startCall(b.dataset.work,true));
+}
+function renderMessages(){
+ const p=phState();p.unread=0;badge();
+ const threads={};
+ for(const m of p.msgs)(threads[m.from]=threads[m.from]||[]).push(m);
+ const names=Object.keys(threads).sort((a,b)=>
+  threads[b][threads[b].length-1].at<threads[a][threads[a].length-1].at?-1:1);
+ body.innerHTML=names.length?names.map(name=>`
+  <div class="phThread"><h4>${esc(name.toUpperCase())}</h4>
+  ${threads[name].slice(-8).map(m=>
+   `<div class="phBub${m.mine?' me':''}">${esc(m.text)}<small>${esc(m.at)}</small></div>`).join('')}
+  <div class="phChips">
+   <button data-reply="${esc(name)}" data-text="Sound, cheers.">Sound, cheers</button>
+   <button data-reply="${esc(name)}" data-text="On my way.">On my way</button>
+   <button data-reply="${esc(name)}" data-text="Give me ten minutes.">Give me ten</button>
+  </div></div>`).join('')
+  :'<p>No messages yet. People you meet will text you here.</p>';
+ body.querySelectorAll('[data-reply]').forEach(b=>b.onclick=()=>{
+  logMsg(b.dataset.reply,b.dataset.text,true);renderMessages();
+  setTimeout(()=>{const n=npcById(PH.contacts.find(id=>
+    (npcById(id)||{}).name===b.dataset.reply));
+   const line=b.dataset.reply==='Landlord'
+    ?'Noted. Don’t be late with the rent.'
+    :(n&&n.lines&&n.lines.length?n.lines[(n.talkIdx++)%n.lines.length]
+      :'Sound. See you soon.');
+   logMsg(b.dataset.reply,line,false);
+   if(ui.open&&ui.app==='messages')renderMessages()},1400)});
+ body.scrollTop=body.scrollHeight;
+}
+function renderBank(){
+ const p=phState();
+ body.innerHTML=`<div class="sub" style="opacity:.65;font-size:11px">BALANCE · CASH IN POCKET</div>
+  <div class="phBal">${money(S.cash)}</div>
+  <div style="font-size:12px;opacity:.75;margin-bottom:12px">Reputation ${S.rep} · Day ${S.day}</div>
+  ${p.txns.length?[...p.txns].reverse().map(t=>`
+   <div class="phTxn"><div>${esc(t.label)}<small>${esc(t.at)} · balance ${money(t.bal)}</small></div>
+   <div class="amt ${t.amount>0?'in':'out'}">${t.amount>0?'+':'−'}${money(Math.abs(t.amount))}</div></div>`).join('')
+   :'<p>No transactions yet. Jobs, shops and rent will show here.</p>'}`;
+}
+function renderCamera(){
+ const p=phState();
+ body.innerHTML=`<p style="font-size:13px;line-height:1.45">Photo mode hides the HUD
+  behind a viewfinder. Shots download as PNGs to this device.</p>
+  <button class="phCall" id="phOpenCam" style="width:100%;padding:13px;font-size:14px">
+  📷 Open camera</button>
+  <p style="font-size:12px;opacity:.7">Photos taken: ${p.photos||0}</p>
+  ${ui.lastThumb?`<img src="${ui.lastThumb}" alt="Last photo"
+   style="width:100%;border-radius:12px">`:''}`;
+ body.querySelector('#phOpenCam').onclick=enterPhoto;
+}
+function renderNotes(){
+ const p=phState();
+ let obj='';
+ try{const o=typeof objectiveTarget==='function'?objectiveTarget():null;
+  const t=document.getElementById('missionTitle'),
+        x=document.getElementById('missionText');
+  obj=`<div class="phObj"><b>CURRENT OBJECTIVE</b>
+   ${t?esc(t.textContent)+'<br>':''}${x?esc(x.textContent):''}
+   ${o?'<br><span style="opacity:.75">'+esc(o.label)+'</span>':''}</div>`}catch(e){}
+ body.innerHTML=obj+
+  `<label style="font-size:11px;letter-spacing:.06em;opacity:.75">YOUR NOTES</label>
+   <textarea id="phNotes" placeholder="Names, prices, who owes you what…">${esc(p.notes||'')}</textarea>
+   <p style="font-size:11px;opacity:.6">Saved on this device as you type.</p>`;
+ const ta=body.querySelector('#phNotes');let deb=null;
+ ta.addEventListener('input',()=>{p.notes=ta.value;
+  clearTimeout(deb);deb=setTimeout(()=>{if(typeof saveGame==='function')saveGame(true)},500)});
+}
+
+/* ---------- calls ---------- */
+function startCall(id,askWork){
+ const n=npcById(id);if(!n)return;
+ ui.call={id,name:n.name,askWork:!!askWork,lines:[],ringing:true,timers:[]};
+ render();
+ ui.call.timers.push(setTimeout(()=>{
+  if(!ui.call||ui.call.id!==id)return;
+  ui.call.ringing=false;
+  const lines=[];
+  if(askWork){
+   const chainDone=(S.mission>=4)||
+    (S.fw&&Array.isArray(S.fw.done)&&S.fw.done.length>=8);
+   if(chainDone&&typeof JOBS!=='undefined'){
+    S.jobIdx=PH.jobByContact[id];
+    const j=JOBS[S.jobIdx%JOBS.length];
+    lines.push('Yeah, got something. '+j.item+' — collect it from '+
+     j.fromName+', take it to '+j.toName+'. £'+j.pay+'. Marker’s on your map.');
+    if(typeof updateMissionHUD==='function')updateMissionHUD();
+    if(typeof saveGame==='function')saveGame(true);
+   }else lines.push('Finish what you’re on first, then ring me. One job at a time.');
+  }else if(n.lines&&n.lines.length){
+   lines.push(n.lines[(n.talkIdx++)%n.lines.length]);
+   if(n.lines.length>1)lines.push(n.lines[(n.talkIdx++)%n.lines.length]);
+  }else lines.push('You alright?');
+  lines.forEach((line,i)=>{
+   ui.call.timers.push(setTimeout(()=>{
+    if(!ui.call||ui.call.id!==id)return;
+    ui.call.lines.push(line);
+    if(typeof say==='function')say(n.name,line); // say-wrap logs it to Messages
+    renderCall()},i*PH.lineMs))});
+  renderCall();
+ },PH.ringMs));
+}
+function endCall(){
+ if(ui.call)ui.call.timers.forEach(clearTimeout);
+ ui.call=null;render();
+}
+function renderCall(){
+ const c=ui.call;if(!c)return;
+ panel.querySelector('#phTitle').textContent=
+  (c.ringing?'Calling ':'On call · ')+c.name;
+ body.innerHTML=`<div id="phCallView">
+  <div class="phAv">${esc(c.name[0])}</div>
+  <div style="font-size:18px;font-weight:800">${esc(c.name)}</div>
+  <div style="opacity:.65;font-size:12px">${c.ringing?'Ringing…':
+   esc(placeOf(npcById(c.id)))}</div>
+  <div id="phCallLog">${c.lines.map(l=>
+   `<div class="phBub">${esc(l)}</div>`).join('')}</div>
+  <button class="phCall" id="phHang" style="background:#b03a3a;margin-top:20px;
+   padding:12px 26px">Hang up</button></div>`;
+ body.querySelector('#phHang').onclick=endCall;
+}
+
+/* ---------- camera / photo mode ---------- */
+function enterPhoto(){
+ ui.photo=true;closePhone();
+ document.body.classList.add('phPhoto');
+ frame.classList.add('on');bar.classList.add('on');
+ if(typeof say==='function')say('','Photo mode — frame it up.');
+}
+function exitPhoto(){
+ ui.photo=false;document.body.classList.remove('phPhoto');
+ frame.classList.remove('on');bar.classList.remove('on');
+}
+function snap(){
+ try{
+  if(typeof renderer==='undefined'||!renderer.domElement)
+   throw new Error('no renderer');
+  if(typeof scene!=='undefined'&&typeof camera!=='undefined')
+   renderer.render(scene,camera);      // same-task render => buffer readable
+  const url=renderer.domElement.toDataURL('image/png');
+  ui.lastThumb=url;
+  const p=phState();p.photos=(p.photos||0)+1;
+  const h=String(Math.floor(S.time||9)).padStart(2,'0'),
+        m=String(Math.floor(((S.time||9)%1)*60)).padStart(2,'0');
+  const a=document.createElement('a');
+  a.href=url;a.download='after-the-reign-day'+(S.day||1)+'-'+h+m+'.png';
+  document.body.appendChild(a);a.click();a.remove();
+  if(typeof say==='function')say('','Photo saved to your downloads.');
+  if(typeof saveGame==='function')saveGame(true);
+  return true;
+ }catch(e){
+  if(typeof say==='function')say('','Camera couldn’t save that shot on this device.');
+  return false;
+ }
+}
+bar.querySelector('#phShot').onclick=snap;
+bar.querySelector('#phExitPhoto').onclick=exitPhoto;
+
+/* ---------- open / close / input ---------- */
+function openPhone(app){
+ if(typeof S!=='undefined'&&!S.started)return;
+ phState();ui.open=true;if(app)ui.app=app;
+ panel.classList.add('on');
+ if(typeof keys!=='undefined')for(const k in keys)keys[k]=false;
+ if(document.pointerLockElement)document.exitPointerLock();
+ render();badge();
+}
+function closePhone(){
+ ui.open=false;panel.classList.remove('on');
+ if(ui.call)endCallSilent();
+}
+function endCallSilent(){
+ if(ui.call)ui.call.timers.forEach(clearTimeout);ui.call=null;
+}
+function togglePhone(){ui.open?closePhone():openPhone()}
+btn.onclick=togglePhone;
+panel.querySelector('#phClose').onclick=closePhone;
+panel.querySelectorAll('#phTabs button').forEach(b=>
+ b.onclick=()=>{endCallSilent();ui.app=b.dataset.app;render()});
+addEventListener('keydown',e=>{
+ if(e.code==='Tab'){e.preventDefault();if(!e.repeat)togglePhone()}
+ else if(e.code==='Escape'){
+  if(ui.photo)exitPhoto();else if(ui.open)closePhone()}
+ else if(ui.open&&!ui.call&&/^Digit[1-5]$/.test(e.code)){
+  ui.app=['contacts','messages','bank','camera','notes'][+e.code.slice(5)-1];
+  render()}
+});
+setInterval(()=>{if(ui.open&&!ui.call&&
+ (ui.app==='contacts'||ui.app==='bank'))render()},1000);
+phState();badge();
+
+/* QA hooks */
+window.__ATR_PHONE={open:openPhone,close:closePhone,toggle:togglePhone,
+ isOpen:()=>ui.open,app:a=>{ui.app=a;if(ui.open)render()},
+ call:(id,work)=>startCall(id,work),hangup:endCall,
+ msg:(from,text)=>logMsg(from,text,false),
+ txn:(amount,label)=>logTxn(amount,label),snap,
+ state:()=>({open:ui.open,app:ui.app,unread:phState().unread,
+  msgs:phState().msgs.length,txns:phState().txns.length,
+  photos:phState().photos,cash:S.cash})};
+function updatePhone(){if(ui.open)render()}
+window.updatePhone=updatePhone;
 })();
 
 </script>

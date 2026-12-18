@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<title>AFTER THE REIGN — Rochdale v0.9</title>
+<title>AFTER THE REIGN — Rochdale v1.0</title>
 <style>
 :root{--ink:#f2f4f5;--muted:#aeb9c1;--glass:rgba(8,14,20,.72);--line:rgba(255,255,255,.16);--lime:#d5f36a;--amber:#ffc46b}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#101820;color:var(--ink);font-family:Inter,system-ui,"Segoe UI",Arial,sans-serif}
@@ -76,7 +76,7 @@ body.touch #bars{left:150px;bottom:14px;width:130px}
     <button id="talkBtn" class="mobbtn">TALK</button><button id="jumpBtn" class="mobbtn">JUMP</button><button id="runBtn" class="mobbtn">RUN</button></div>
 </div>
 <div id="start"><div class="card">
-  <div class="kicker">A GROUNDED OPEN-WORLD SANDBOX · v0.9</div>
+  <div class="kicker">A GROUNDED OPEN-WORLD SANDBOX · v1.0</div>
   <h1>AFTER<br><span>THE REIGN</span></h1>
   <p>Back in Rochdale with £120 and no name. Milkstone Road, Deeplish, the town centre, Newbold — meet people, take honest work, learn the back streets, and earn a reputation the town remembers.</p>
   <p id="saveInfo"></p>
@@ -6580,6 +6580,13 @@ const parkedGroups=[];
 function parkedCar(x,z,ry,color){const g=makeCarBody(color);parkedGroups.push({g,heading:ry,vx:0,vz:0,steer:0});g.position.set(x,0,z);g.rotation.y=ry;scene.add(g);
  collide(x,z,Math.abs(Math.sin(ry))>0.5?4.3:2.1,Math.abs(Math.sin(ry))>0.5?2.1:4.3,1.5)}
 
+/* v1.0 Newbold-east roads (manual; ROADS unchanged): Moss z=32 + Milnrow z=64
+   extended x64->128, new N-S x=96 z0..64 */
+for(const z of[32,64]){ground(96,z,64,10,MAT.asphalt,.005);
+ ground(96,z-6.6,64,3.2,MAT.pavement,.025);ground(96,z+6.6,64,3.2,MAT.pavement,.025);
+ for(let x=70;x<126;x+=6)if(Math.abs(x-96)>7)I('mark',x,.035,z,2.6,.02,.16)}
+ground(96,32,10,64,MAT.asphalt);ground(89.4,32,3.2,64,MAT.pavement,.02);ground(102.6,32,3.2,64,MAT.pavement,.02);
+for(let z=6;z<60;z+=6)if(Math.abs(z-32)>7)I('mark',96,.03,z,.16,.02,2.6);
 /* districts (blocks between roads; centres at ±16/±48) */
 /* NW terraces */ terraceRow(-48,-52,4,'S',MAT.brickRed);terraceRow(-48,-40,4,'N',MAT.stone);
 terraceRow(-16,-52,4,'S',MAT.brickDark);terraceRow(-16,-40,4,'N',MAT.brickRed);
@@ -6590,6 +6597,8 @@ terraceRow(-48,12,4,'S',MAT.brickDark);terraceRow(-48,24,4,'N',MAT.brickRed);
 /* SW terraces + alley */ terraceRow(-16,12,4,'S',MAT.stone);terraceRow(-16,24,4,'N',MAT.brickDark);
 terraceRow(48,12,4,'S',MAT.brickRed);terraceRow(48,24,4,'N',MAT.stone);
 terraceRow(-48,44,4,'S',MAT.brickRed);terraceRow(48,44,4,'S',MAT.brickDark);
+/* v1.0 Newbold east (NR layout): mirrored rows, cx=114 clear of x=96 road (plan cx=104 sat on carriageway) */
+terraceRow(114,12,4,'S',MAT.brickRed);terraceRow(114,24,4,'N',MAT.brickDark);terraceRow(114,44,4,'S',MAT.stone);
 /* centre parade (north of Market St, faces south) */
 const POI={};
 shop(-19,-13,11,'ROCHDALE LIBRARY','#33302a','#f2e6c8',MAT.stone);
@@ -6695,8 +6704,8 @@ function streetSign(x,z,text,ry=0){cyl(x,1.3,z,.05,2.6,MAT.dark);
  s.position.set(x,2.45,z);s.rotation.y=ry;scene.add(s)}
 streetSign(38.5,-8,'MILKSTONE ROAD',Math.PI/2);
 streetSign(8.6,-14,'TWEEDALE STREET',Math.PI/2);
-streetSign(-38,38.5,'MOSS STREET');
-streetSign(-8,70.5,'MILNROW ROAD');
+streetSign(104,38.5,'MOSS STREET');streetSign(-38,38.5,'HEYWOOD ROAD');
+streetSign(96,70.5,'MILNROW ROAD');
 streetSign(-38,-8,'DANE STREET');
 streetSign(38.5,38,'DEEPLISH STREET',Math.PI/2);
 streetSign(56,-35.5,'HARE STREET');
@@ -6709,7 +6718,7 @@ const cineSign=new THREE.Mesh(new THREE.PlaneGeometry(10,1.5),
 cineSign.position.set(16,8.6,-34.9);scene.add(cineSign);
 streetSign(-24,-25.5,'SMITH STREET');
 streetSign(24,8.6,'DEEPLISH');
-streetSign(-24,38.5,'NEWBOLD');
+streetSign(88,38.5,'NEWBOLD');
 streetSign(-70,-24,'SPOTLAND');
 const asdaSign=new THREE.Mesh(new THREE.PlaneGeometry(9,1.6),
  new THREE.MeshBasicMaterial({map:signTex('ASDA · DANE STREET','#1e6b3a','#ffffff')}));
@@ -7717,10 +7726,11 @@ if(typeof window!=='undefined')window.__ATR_EXPANSION_V09=EXPANSION_V09;
 /* ============================================================================
    AFTER THE REIGN — NR DISTRICT LAYOUT (v0.9 layout lane)
    Northern Reign district positions copied at scale 1/7 into ATR coords
-   (x east, z south, centre parade = origin area). Core POIs do NOT move:
-   centre (0,-10), Deeplish sign (24,8.6), Newbold sign (-24,38.5) and
-   Spotland stadium (expansion-v09, -48,-79) stay exactly where they are,
-   even where pure NR scale would put Newbold east (82.9,30.7) — core wins.
+   (x east, z south, centre parade = origin area). Centre (0,-10),
+   Deeplish sign (24,8.6) and Spotland stadium (expansion-v09, -48,-79)
+   stay where they are; Newbold moves EAST to its NR side (104,32) in
+   v1.0 (pure NR scale 82.9,30.7, placed past Deeplish) — core no longer
+   wins for Newbold, and the old SW site is no longer Newbold.
    Bamford/Norden are only ~5.7 apart at 1/7 scale, so they are spread
    along the same north road (Bamford west, Norden east, NR order kept);
    Heywood (-144.3,8.6 at scale) is clamped inside the bound.
@@ -7735,8 +7745,9 @@ if(typeof window!=='undefined')window.__ATR_EXPANSION_V09=EXPANSION_V09;
    3) placeName hook — prepend inside placeName(x,z) in atr.js:
           const nr=typeof placeNameNR==='function'?placeNameNR(x,z):null;
           if(nr)return nr;
-      placeNameNR only answers for the NEW districts (null in the core),
-      so River Roch / Station / Deeplish / Newbold core names are untouched.
+      placeNameNR answers for the NR districts incl. Newbold east
+      (x>80, 4<z<76: 'Newbold · Moss Street') and is null in the core;
+      it is the ONE owner of that name — atr.js placeName must not add it.
    4) Optional HQ follow-ups (not done here): minimap scale 205 -> ~310 and
       new roads on drawMap(); fog far 210 is fine; traffic/NPC routes do
       not know the new roads (player-only for now, nothing blocks them).
@@ -7768,7 +7779,7 @@ function col(x,z,w,d,h){collide(x,z,w,d,h);stats.colliders++}
 const b=(mat,x,y,z,sx,sy,sz,cast=false,rx=0,ry=0,rz=0)=>si(BOX,mat,x,y,z,sx,sy,sz,cast,rx,ry,rz);
 const water=M(0x2e4a55,.25,.1);
 
-/* ---------- districts: NR coords /7, placed anchor (core wins where noted) */
+/* ---------- districts: NR coords /7, placed anchor (Newbold east, v1.0) */
 const SCALE=1/7;
 const districts=[
  {id:'norden',    name:'Norden',     x:-76,  z:-106, r:30, nr:[-600,-740]},
@@ -7777,7 +7788,7 @@ const districts=[
  {id:'heywood',   name:'Heywood',    x:-122, z:9,    r:34, nr:[-1010,60]},
  {id:'centre',    name:'Town Centre',x:0,    z:-10,  r:26, nr:[0,-70],    core:true},
  {id:'deeplish',  name:'Deeplish',   x:24,   z:9,    r:30, nr:[150,340],  core:true},
- {id:'newbold',   name:'Newbold',    x:-24,  z:38,   r:30, nr:[580,215],  core:true},
+ {id:'newbold',   name:'Newbold',    x:104,  z:32,   r:30, nr:[580,215],  core:true},
  {id:'castleton', name:'Castleton',  x:-98,  z:86,   r:28, nr:[-650,570]},
  {id:'kingsway',  name:'Kingsway',   x:47,   z:109,  r:30, nr:[330,760]},
  {id:'falinge',   name:'Falinge',    x:47,   z:-78,  r:22, nr:null, expansion:true},
@@ -7785,6 +7796,7 @@ const districts=[
  {id:'manchester',name:'Manchester', x:76,   z:141,  r:12, nr:null, edge:true},
 ];
 function placeNameNR(x,z){
+ if(x>80&&z>4&&z<76)return'Newbold · Moss Street';
  if(Math.abs(x)<9&&Math.abs(z+106)<8)return'River Roch · Norden Bridge';
  if(z>136&&x>56)return'Manchester';
  if(z>122&&x>56)return'Middleton';
@@ -8324,7 +8336,7 @@ addNPC('danny','Danny',14,5.6,0x2e3a4a,{beard:true},null);
 addNPC('ruth','Ruth',16,15.5,0x6e7a3a,{},loopAround(16,22,9));
 addNPC('samira','Samira',20,5.6,0x3a6b6e,{hijab:0x2e4a5e},null);
 addNPC('colin','Colin',44,-13.5,0x4a5e3a,{cap:0x2e4a3a},loopAround(48,-16,8));
-const sunny=addNPC('sunny','Sunny',-44,28.5,0x3a5a7a,{},loopAround(-48,16,13.4));
+const sunny=addNPC('sunny','Sunny',108,28.5,0x3a5a7a,{},loopAround(104,16,13.4));
 sunny.first='Yo fam. New face round Newbold? I’m Sunny. Stick with me, you’ll be sound.';
 sunny.lines=['Yo fam, you good?','Moss Street’s quiet today. Too quiet.','You need work, Mo always knows somebody.','Newbold looks after its own, remember that.'];
 const chiko=addNPC('chiko','Chiko',38,-8,0x22262b,{cap:0x15181b},loopAround(38,-16,9));
@@ -8338,7 +8350,7 @@ if(typeof ATR_CONTENT_V03!=='undefined'){const c=ATR_CONTENT_V03;
 const ambientLines=["You alright?","Cold one today, innit. Well — proper cold.",
  "Bus is late again. Always is.","Mind how you go.","Town's changing, bit by bit.",
  "You want the market, it's just round there.","Rain's coming, I can feel it."];
-for(let i=0;i<12;i++){const cx=pick([-48,-16,16,48]),cz=pick([-48,-16,16,48]);
+for(let i=0;i<12;i++){const cx=pick([-48,-16,16,48,104]);let cz=pick([-48,-16,16,48]);if(cx===104)cz=pick([16,48]);
  if(cx===48&&cz===-16)continue;
  const n=addNPC('local'+i,'Local',cx-13,cz-13,pick(carCols.concat([0x7a6a8c,0x8c7a5a])),
   rnd()<.25?{cap:pick(carCols)}:{},loopAround(cx,cz,Math.abs(cx)===16?9.5:13.4));
@@ -8631,6 +8643,7 @@ const HOME_DOORS=[
  [-44,-34.5],[-52,-34.5],[-12,-34.5],[-20,-34.5],[44,-34.5],[52,-34.5],
  [-44,18.5],[-52,18.5],[-12,18.5],[44,18.5],[52,18.5],[-44,38.5],
  [44,38.5],[-52,-9.5],[-42,-9.5],[12,-34.5],[-12,38.5],[52,38.5],
+ [100,18.5],[112,18.5],[100,38.5],[112,38.5], // Newbold east (v1.0)
 ];
 /* shelter spots: under canopies / shop fronts / pavilion / bus stops */
 const SHELTERS=[
@@ -10190,9 +10203,9 @@ window.__ATR_INTERIORS2 = {
 /* ---------- catalogue: tiers ---------- */
 /* Doors: room = POI.home doorstep (-20,7.2). Flat = west council flats
    flats(-42,-16,11,20): south door face z=-6, doorstep (-42,-4.6).
-   House = SW terrace row terraceRow(-48,44,4,'S'): end house door at
-   hx-1.2 where hx=-48-10.4+2.6=-55.8 -> door x=-57, face z=48.5,
-   doorstep (-57,50.2). Interior shells sit below their buildings. */
+   House = Newbold east terrace row terraceRow(114,44,4,'S') [HQ cx=114 clear of x=96 road]: end house
+   door at hx-1.2 where hx=114-10.4+2.6=106.2 -> door x=105, face z=48.5,
+   doorstep (105,50.2). Interior shells sit below their buildings. */
 const PROP_TIERS = [
   { id: 'room', name: 'Room above the café', short: 'Room',
     door: { x: -20, z: 7.2, heading: Math.PI }, interior: 'home',
@@ -10204,8 +10217,8 @@ const PROP_TIERS = [
     deposit: 600, rent: 220, bills: 65, repReq: 25, comfortBase: 30,
     blurb: 'One bed, own kitchen, lift that works most days.' },
   { id: 'house', name: 'Terraced house, Newbold', short: 'House',
-    door: { x: -57, z: 50.2, heading: 0 }, interior: 'propHouse',
-    ox: -55.8, oz: 44, w: 11.4, d: 8.6,
+    door: { x: 105, z: 50.2, heading: 0 }, interior: 'propHouse',
+    ox: 106.2, oz: 44, w: 11.4, d: 8.6,
     deposit: 1200, rent: 380, bills: 110, repReq: 80, comfortBase: 55,
     blurb: 'Two up two down, back yard, your own front door.' },
 ];
@@ -11373,7 +11386,8 @@ window.__ATR_TRAFFIC={
    Signalised junctions at:
      A) Bridge 1 / Milkstone Road   (32, 0)   — bridge road z=0 × Milkstone x=32
      B) Moss Street / Dane Street   (-32, 32) — Moss St z=32 × Dane St x=-32
-   (B is the Newbold-side Moss St junction on the inner traffic loop;
+   (B is the west-side Moss St junction on the inner traffic loop —
+    Newbold itself now sits east (v1.0), so B is no longer Newbold-side;
     move TL_JUNCTIONS[1].cx/cz to (32,32) if the Milkstone/Moss corner
     is wanted instead — approaches, poles and stop lines regenerate.)
 
@@ -12222,6 +12236,312 @@ window.__ATR_COMBAT={
   blocking:cp.blocking,policeMode:cp.policeMode,catchT:+cp.catchT.toFixed(2)}),
  punch:()=>cpPunch(),dodge:()=>cpDodge(),
  addHeat:n=>cpAddHeat(n||1),clearHeat:()=>{cp.heat=0;cpDrawStars()},
+};
+})();
+
+/* ============================================================================
+   AFTER THE REIGN v1.0 — incident bus + police knowledge (paste-ready)
+   NR inspiration #1 (dev/nr-inspiration.md): occurrence != perception
+   != report != memory. Police act on what they were told, not on truth.
+   ----------------------------------------------------------------------------
+   INTEGRATION (2 edits, no atr.js logic changes):
+   1. build.py marker tuple mapping the __INCIDENT__ marker comment
+      to "incident-v10.js" (marker spelled as in build.py's other tuples).
+      Marker in atr.js immediately AFTER the COMBAT_POLICE marker, so
+      window.__ATR_COMBAT exists when this module wraps its addHeat.
+      (If spliced earlier it still works: the wrap retries for ~10s.)
+   2. loop(): one line AFTER updateCombatPolice(dt);  — order matters,
+      this module overrides the police car's route after combat sets it:
+          if(typeof updateIncident==='function')updateIncident(dt);
+      No loop line = a 100ms interval fallback drives it (less smooth
+      search steering, still correct); first loop call disables fallback.
+
+   WHAT IT DOES
+   - One bus: emitIncident({type,severity,x,z,actor,target,ctx}) with
+     types scuffle | crash | theft-seen | helped | race | noise.
+     Records are bounded (120 global, 24 remembered per named person),
+     deduped by id and by a 1.2s same-type/nearby window.
+   - Perception is computed, not assumed: witnesses = NPCs in range with
+     a clear midpoint line (pointBlocked, guarded); the police car only
+     "sees" inside 42m with line of sight. Unwitnessed minor trouble
+     never reaches the police at all.
+   - Reports take time: a witness phones it in after a delay (named
+     locals fastest, anonymous serious reports slowest). Until a report
+     lands, the police car is held off the player's exact position —
+     dispatch is not telepathy.
+   - Police knowledge is a record {x,z,confidence,radius,age,type,area},
+     never the player's live position: report positions are jittered by
+     (1-confidence), confidence decays, the search radius grows. The car
+     drives to the last reported spot, then sweeps search points around
+     it. Only an actual sighting refreshes knowledge to exact.
+   - Heat stays owned by combat-police. This module only (a) adds heat
+     when a report lands, scaled by severity x confidence, and (b)
+     cools heat slightly once knowledge has gone fully stale, so
+     breaking line of sight and staying gone genuinely loses them.
+     Internal combat heat rises are detected by polling
+     __ATR_COMBAT.state().heat and turned into incidents with
+     heatApplied=true, so nothing is ever double-counted.
+   - Memory: named witnesses remember what they saw (S.incident.mem,
+     rides the existing save spread; old saves gain it lazily).
+     INCIDENT.lineFor(npc) only ever claims what a record backs.
+
+   EMITTING FROM OTHER SYSTEMS (all optional, all guarded):
+       if(window.INCIDENT)INCIDENT.emit({type:'helped',severity:1,
+         x:player.pos.x,z:player.pos.z,ctx:'returned the wallet'});
+   Subscribers: INCIDENT.on(fn) — fn(record) for every incident.
+   ============================================================================ */
+(function(){
+'use strict';
+
+/* ---------- tunables ---------- */
+const INC={
+ witnessRange:16, policeSight:42, heatSight:46,
+ maxRecords:120, maxMemPerNamed:24, dedupeWindow:1.2, dedupeDist:6,
+ reportDelayNamed:2.5, reportDelayLocal:5, reportDelayAnon:11,
+ confidenceDecay:.028,        // per second once reported
+ radiusGrow:1.1,              // m/s the search circle widens
+ staleConfidence:.14,         // below this, police give up the spot
+ searchArrive:4.5,            // m: close enough to pick next sweep point
+ searchCruise:9.5, holdCruise:3.5,
+ heatPollJump:.18,            // heat rise that counts as a new incident
+ staleCoolRate:.12,           // extra heat/s shed once knowledge stale
+ types:{scuffle:{sev:2,police:true},crash:{sev:2.5,police:true},
+  'theft-seen':{sev:1.5,police:true},noise:{sev:.6,police:true},
+  helped:{sev:1,police:false},race:{sev:1,police:false}},
+ namedIds:['mo','leanne','gaz','priya','danny','ruth','samira','colin',
+  'sunny','chiko'],
+};
+const clampN=(v,a,b)=>Math.max(a,Math.min(b,v));
+const dist=(ax,az,bx,bz)=>Math.hypot(ax-bx,az-bz);
+const hasPlayer=()=>typeof player!=='undefined'&&player&&player.pos;
+const started=()=>typeof S!=='undefined'&&S&&S.started;
+const combat=()=>typeof window!=='undefined'&&window.__ATR_COMBAT;
+const heatNow=()=>{const c=combat();return c&&c.state?c.state().heat:0};
+const starsNow=()=>Math.ceil(heatNow());
+function saySafe(name,text){try{if(typeof say==='function')say(name,text)}catch(e){}}
+function areaAt(x,z){try{if(typeof placeName==='function')return placeName(x,z)}catch(e){}
+ return 'Rochdale'}
+
+/* ---------- durable memory (named witnesses only) ---------- */
+function memStore(){
+ if(typeof S==='undefined'||!S)return null;
+ if(!S.incident||typeof S.incident!=='object')S.incident={mem:{}};
+ if(!S.incident.mem)S.incident.mem={};
+ return S.incident.mem}
+
+/* ---------- bus state (transient; memory above is the durable part) --- */
+let seq=0,clock=0,lastHeat=0,internalHeat=false,fallbackTimer=null;
+const records=[],pendingReports=[],subscribers=[];
+let knowledge=null;   // {x,z,confidence,radius,age,type,area,sev,searchIdx,searchPt}
+let heldDispatch=false;
+
+function policeCar(){
+ if(typeof cars==='undefined'||!cars||!cars.length)return null;
+ return cars.find(c=>c&&c.isPolice)||cars[4]||null}
+function losClear(x,z){ /* same cheap midpoint test combat-police uses */
+ if(!hasPlayer()||typeof pointBlocked!=='function')return true;
+ try{return !pointBlocked((x+player.pos.x)/2,(z+player.pos.z)/2,1.6)}
+ catch(e){return true}}
+function policeSeesPlayer(){
+ const c=policeCar();if(!c||!hasPlayer())return false;
+ const d=dist(player.pos.x,player.pos.z,c.g.position.x,c.g.position.z);
+ return d<INC.policeSight&&losClear(c.g.position.x,c.g.position.z)}
+
+/* ---------- perception ---------- */
+function perceive(x,z,excludeId){
+ const named=[],locals=[];
+ if(typeof npcs!=='undefined'&&npcs)for(const n of npcs){
+  if(!n||!n.g||n.id===excludeId||n.cpFleeT>0)continue;
+  if(dist(x,z,n.g.position.x,n.g.position.z)<INC.witnessRange&&
+     losClear(n.g.position.x,n.g.position.z))
+   (INC.namedIds.includes(n.id)?named:locals).push(n.id)}
+ return{named,locals,police:policeSeesPlayer()}}
+
+/* ---------- emit ---------- */
+function emit(input){
+ if(!input||!started())return null;
+ const type=INC.types[input.type]?input.type:'noise';
+ const spec=INC.types[type];
+ const x=input.x!=null?input.x:(hasPlayer()?player.pos.x:0);
+ const z=input.z!=null?input.z:(hasPlayer()?player.pos.z:0);
+ const id=input.id||('inc'+(++seq));
+ if(records.some(r=>r.id===id))return null;                 // dedupe by id
+ const dup=records.find(r=>r.type===type&&clock-r.t<INC.dedupeWindow&&
+  dist(x,z,r.x,r.z)<INC.dedupeDist);
+ if(dup)return dup;                                          // same scuffle
+ const wit=input.witnesses||perceive(x,z,input.target);
+ const rec={id,type,t:clock,day:(typeof S!=='undefined'&&S.day)||1,
+  x,z,area:areaAt(x,z),actor:input.actor||'player',
+  target:input.target||null,severity:input.severity!=null?input.severity:spec.sev,
+  witnesses:wit,ctx:input.ctx||'',source:input.source||'bus',
+  heatApplied:!!input.heatApplied,reported:false};
+ records.push(rec);
+ if(records.length>INC.maxRecords)records.splice(0,records.length-INC.maxRecords);
+ /* named witnesses remember — this is the only durable write */
+ const mem=memStore();
+ if(mem)for(const nid of wit.named){
+  if(!mem[nid])mem[nid]=[];
+  mem[nid].push({type,day:rec.day,area:rec.area,ctx:rec.ctx});
+  if(mem[nid].length>INC.maxMemPerNamed)
+   mem[nid].splice(0,mem[nid].length-INC.maxMemPerNamed)}
+ for(const fn of subscribers){try{fn(rec)}catch(e){}}
+ /* report pipeline: perception -> (delay) -> police knowledge */
+ if(spec.police&&rec.actor==='player'){
+  if(wit.police)landReport(rec,1,'police saw it themselves');
+  else if(wit.named.length)queueReport(rec,INC.reportDelayNamed,.85);
+  else if(wit.locals.length)queueReport(rec,INC.reportDelayLocal,.65);
+  else if(rec.severity>=2.2)queueReport(rec,INC.reportDelayAnon,.4);
+  /* else: nobody saw, nobody phones. It stays between you and the street. */}
+ return rec}
+function queueReport(rec,delay,confidence){
+ pendingReports.push({rec,eta:clock+delay,confidence})}
+function landReport(rec,confidence,how){
+ rec.reported=true;
+ /* reports never stamp the exact position unless police saw it */
+ const jitter=confidence>=1?0:(1-confidence)*14;
+ const ang=(seq*2.399)%(Math.PI*2);          // deterministic spread
+ knowledge={x:rec.x+Math.cos(ang)*jitter,z:rec.z+Math.sin(ang)*jitter,
+  confidence,radius:6+(1-confidence)*16,age:0,type:rec.type,
+  area:rec.area,sev:rec.severity,searchIdx:0,searchPt:null};
+ heldDispatch=false;
+ if(!rec.heatApplied){
+  const c=combat();
+  if(c&&c.addHeat){internalHeat=true;
+   c.addHeat(clampN(rec.severity*confidence*.55,.2,2.2));
+   internalHeat=false}}
+ saySafe('',how==='police saw it themselves'
+  ?'Police saw that. Stop, or lose them properly.'
+  :'Someone’s phoned it in — police are heading to '+rec.area+'.');
+ lastHeat=heatNow()}
+
+/* ---------- heat bridge: combat's internal rises become incidents ----- */
+function pollHeat(){
+ const h=heatNow();
+ if(h-lastHeat>INC.heatPollJump&&hasPlayer()&&!internalHeat){
+  /* combat-police already applied this heat; we only add perception,
+     the report delay and the knowledge record — never more heat */
+  emit({type:'scuffle',severity:clampN((h-lastHeat)*2.2,.8,3),
+   x:player.pos.x,z:player.pos.z,heatApplied:true,source:'heat-rise'})}
+ if(h===0&&lastHeat>0){knowledge=null;pendingReports.length=0;
+  heldDispatch=false}
+ lastHeat=h}
+/* external addHeat callers (factions nudges, encounters) also leave a
+   knowledge trail instead of teleporting police knowledge to the player */
+let wrapTries=0;
+function wrapAddHeat(){
+ const c=combat();
+ if(!c||!c.addHeat){if(++wrapTries<100)setTimeout(wrapAddHeat,100);return}
+ if(c.__incidentWrapped)return;c.__incidentWrapped=true;
+ const orig=c.addHeat;
+ c.addHeat=function(n){orig(n);
+  if(n>=.5&&!internalHeat&&hasPlayer())
+   emit({type:'noise',severity:clampN(n*1.6,.8,3),x:player.pos.x,
+    z:player.pos.z,heatApplied:true,source:'addHeat'});
+  lastHeat=heatNow()}}
+
+/* ---------- police act on knowledge, not truth ---------- */
+function searchPoint(k){
+ /* deterministic ring sweep around the last reported spot */
+ const i=k.searchIdx++;
+ if(i===0)return{x:k.x,z:k.z};
+ const ang=i*2.399,r=Math.min(k.radius,8+i*3.2);
+ return{x:k.x+Math.cos(ang)*r,z:k.z+Math.sin(ang)*r}}
+function drivePolice(dt){
+ const c=policeCar();if(!c||!hasPlayer())return;
+ const stars=starsNow();
+ if(stars===0)return;                       // combat restores patrol
+ if(policeSeesPlayer()){
+  /* genuine sighting: knowledge refreshes to (near-)exact and combat's
+     own pursuit steering is correct — leave the car to it */
+  knowledge={x:player.pos.x,z:player.pos.z,confidence:1,radius:5,age:0,
+   type:knowledge?knowledge.type:'scuffle',area:areaAt(player.pos.x,player.pos.z),
+   sev:knowledge?knowledge.sev:2,searchIdx:0,searchPt:null};
+  heldDispatch=false;return}
+ if(!knowledge){
+  /* heat exists but no report has landed: hold dispatch off the
+     player's position. The car rolls slowly where it is. */
+  if(pendingReports.length||heldDispatch){
+   heldDispatch=true;
+   c.route=[[c.g.position.x,c.g.position.z]];c.wp=0;
+   c.cruise=INC.holdCruise}
+  return}
+ /* stale knowledge: go to the reported spot, then sweep around it */
+ knowledge.age+=dt;
+ knowledge.confidence=Math.max(0,knowledge.confidence-INC.confidenceDecay*dt);
+ knowledge.radius=Math.min(70,knowledge.radius+INC.radiusGrow*dt);
+ if(knowledge.confidence<INC.staleConfidence){
+  /* they've lost the thread — shed heat a little faster than combat's
+     own cooling, then forget the spot entirely */
+  const cc=combat();
+  if(cc&&cc.addHeat&&heatNow()>0){internalHeat=true;
+   cc.addHeat(-INC.staleCoolRate*dt);internalHeat=false;
+   lastHeat=heatNow()}
+  if(knowledge.confidence<=0){knowledge=null;
+   saySafe('','Police have lost you. Keep it that way.')}
+  return}
+ if(!knowledge.searchPt)knowledge.searchPt=searchPoint(knowledge);
+ const sp=knowledge.searchPt;
+ if(dist(sp.x,sp.z,c.g.position.x,c.g.position.z)<INC.searchArrive)
+  knowledge.searchPt=searchPoint(knowledge);
+ const bound=typeof BOUND!=='undefined'?BOUND:150;
+ c.route=[[clampN(knowledge.searchPt.x,-bound,bound),
+           clampN(knowledge.searchPt.z,-bound,bound)]];
+ c.wp=0;
+ c.cruise=INC.searchCruise+stars*1.1}
+
+/* ---------- memory lines: only what a record backs ---------- */
+const MEM_LINES={scuffle:'I saw that scuffle. Round here, we remember.',
+ crash:'That crash — I saw it. Watch yourself on these roads.',
+ 'theft-seen':'I saw what you did. Don’t think it went unnoticed.',
+ noise:'You’ve been drawing attention. People talk.',
+ helped:'I haven’t forgotten what you did for us. Thank you.',
+ race:'Heard about your driving. Fast, I’ll give you that.'};
+function memoryFor(npcId){const mem=memStore();
+ return mem&&mem[npcId]?mem[npcId].slice():[]}
+function lineFor(npc){
+ const id=typeof npc==='string'?npc:(npc&&npc.id);
+ const mem=memoryFor(id);if(!mem.length)return null;
+ const last=mem[mem.length-1];
+ return MEM_LINES[last.type]||null}
+
+/* ---------- per-frame ---------- */
+function updateIncident(dt){
+ if(fallbackTimer){clearInterval(fallbackTimer);fallbackTimer=null}
+ if(!started())return;
+ clock+=dt;
+ for(let i=pendingReports.length-1;i>=0;i--){
+  if(clock>=pendingReports[i].eta){
+   const p=pendingReports.splice(i,1)[0];
+   landReport(p.rec,p.confidence,'phoned in')}}
+ pollHeat();
+ drivePolice(dt)}
+fallbackTimer=setInterval(()=>{ /* only until loop() takes over */
+ if(!started())return;
+ clock+=.1;
+ for(let i=pendingReports.length-1;i>=0;i--)
+  if(clock>=pendingReports[i].eta){const p=pendingReports.splice(i,1)[0];
+   landReport(p.rec,p.confidence,'phoned in')}
+ pollHeat();drivePolice(.1)},100);
+wrapAddHeat();
+
+/* ---------- public API + QA hooks ---------- */
+window.INCIDENT={emit,on:fn=>{if(typeof fn==='function')subscribers.push(fn)},
+ memoryFor,lineFor,
+ knowledge:()=>knowledge?{...knowledge}:null,
+ records:()=>records.slice()};
+window.updateIncident=updateIncident;
+window.__ATR_INCIDENT={
+ state:()=>({clock:+clock.toFixed(1),records:records.length,
+  pending:pendingReports.length,heldDispatch,
+  knowledge:knowledge?{x:+knowledge.x.toFixed(1),z:+knowledge.z.toFixed(1),
+   confidence:+knowledge.confidence.toFixed(2),
+   radius:+knowledge.radius.toFixed(1),age:+knowledge.age.toFixed(1),
+   type:knowledge.type,area:knowledge.area}:null,
+  heat:heatNow(),stars:starsNow()}),
+ emit:(type,sev)=>emit({type:type||'scuffle',severity:sev}),
+ step:dt=>updateIncident(dt||.1),
+ clear:()=>{records.length=0;pendingReports.length=0;knowledge=null;
+  heldDispatch=false},
 };
 })();
 
@@ -13338,7 +13658,7 @@ const fwPos = t => !t ? { x: 0, z: 0 }
 /* Fixed stage points that are places, not people (current v0.5 map). */
 const FW_POINTS = {
   shutter:  { x: 47,  z: 50.5, name: "Haji's shutter" },        // by POI.depot
-  mossSt:   { x: -38, z: 32,   name: "Mrs Akhtar's door, Moss Street" },
+  mossSt:   { x: 114, z: 32,   name: "Mrs Akhtar's door, Moss Street" },
   spotland: { x: -58, z: -44,  name: 'the Spotland drop' },
   pavilion: { x: 48,  z: -19.5, name: 'Deeplish Green pavilion' },
   cage:     { x: 42,  z: -9,   name: 'the five-a-side cage' },
@@ -15997,7 +16317,7 @@ const RACE={
  cps:[ /* sequential — bridges are the only river crossings, as the map is */
   {x:32,z:0, r:10,name:'Milkstone corner'},
   {x:32,z:16,r:9, name:'Milkstone Road'},
-  {x:32,z:32,r:10,name:'Moss Street corner'},
+  {x:32,z:32,r:10,name:'Deeplish corner'},
   {x:0, z:32,r:9, name:'Bridge 2 · Moss Street'},
   {x:-32,z:32,r:10,name:'Dane Street corner'},
   {x:-32,z:16,r:9, name:'Dane Street'},
@@ -17014,24 +17334,28 @@ const updateMusic=dt=>music.update(dt);
 function placeName(x,z){const nr=typeof placeNameNR==='function'?placeNameNR(x,z):null;if(nr)return nr;
  if(z>72&&x>26&&z<100)return'Station Approach';
  if(Math.abs(x)<7)return'River Roch';
- if(x>7){if(z>32)return'Deeplish · Lower Tweedale';
+ /* Newbold-east name owned by placeNameNR (district-nr) - one owner */
+ if(x>7&&x<=80){if(z>32)return'Deeplish · Lower Tweedale';
   if(z<-32)return'Deeplish · Hare Street';
   return'Deeplish · Milkstone Road'}
  if(z<-32&&x<-32)return'Spotland';
- if(z>10)return'Newbold · Moss Street';
+ if(z>10)return'Heywood Road';
  if(Math.abs(z)<26)return'Town Centre';
  return'Rochdale'}
 let mapT=0;
 function drawMap(){const c=$('mapCanvas'),g=c.getContext('2d'),w=c.width;
- const sc=w/205,cx=w/2,cy=w/2;
+ const sc=w/310,cx=w/2,cy=w/2; /* v1.0: cover NR districts incl Newbold-east */
  g.fillStyle='#22302a';g.fillRect(0,0,w,w);
  g.fillStyle='#2e4a55';g.fillRect(cx-88*sc,0,13*sc,w); // river
  g.fillStyle='#4c565e';
  for(const r of ROADS){g.fillRect(cx+r*sc-3,0,6,w);g.fillRect(0,cy+r*sc-3,w,6)}
  g.fillStyle='#7d8478';
- for(const bx of[-48,-16,16,48])for(const bz of[-48,-16,16,48])
+ for(const bx of[-48,-16,16,48,104])for(const bz of[-48,-16,16,48])
   g.fillRect(cx+bx*sc-11,cy+bz*sc-11,22,22);
  g.fillStyle='#3d5c42';g.fillRect(cx+48*sc-12,cy-16*sc-12,24,24);
+ g.fillStyle='#cfe3c8';g.font='700 9px system-ui';g.textAlign='center';
+ for(const[lb,lx,lz]of[['SPOTLAND',-48,-48],['CENTRE',-16,16],['DEEPLISH',48,16],['NEWBOLD',104,32],['HEYWOOD RD',-48,48]])
+  g.fillText(lb,cx+lx*sc,cy+lz*sc);
  const o=objectiveTarget();
  g.fillStyle='#d5f36a';g.beginPath();
  g.arc(cx+o.x*sc,cy+o.z*sc,6,0,7);g.fill();
@@ -17079,20 +17403,31 @@ let lastT=performance.now(),elapsedT=0;let fpsEMA=60,qualT=0,saveT=0;
 
 /* ---------- tunables / geography (mirrors atr.js world build) ---------- */
 const FM={
- extent:104,                 // world metres shown each way from centre
+ extent:145,                 // BOUND=145: NR districts + Newbold east (x2=140) in frame
+ coreExtent:104,             // core road grid / railway clip (through-roads excepted)
  riverHalf:4.75,             // River Roch: ground(0,0,9.5,200) at x=0
- bridges:[{z:0,w:13},{z:32,w:11}],   // the only two crossings
+ bridges:[{z:0,w:13},{z:32,w:11},{z:-106,w:10}], // Milkstone/Moss + Norden Bridge
  railwayZ:86,                // station bridge / line across the south
  refreshMs:200,
 };
-/* District tints + labels, matching placeName() zones (inspired-by layout:
-   Spotland NW, Town Centre W, Newbold SW, Deeplish E, Station SE). */
+/* District tints + labels, matching placeName() zones: Spotland NW,
+   Town Centre W/SW, Deeplish E, Newbold E past Deeplish, Station SE;
+   NR ring: Bamford/Norden N, Falinge NE, Heywood W, Castleton SW,
+   Kingsway/Middleton/Manchester S (district-nr-v09 anchors). */
 const DISTRICTS=[
  {name:'SPOTLAND',     x1:-104,z1:-104,x2:-6,  z2:-32, fill:'rgba(122,132,168,.14)', lx:-55,lz:-70},
- {name:'TOWN CENTRE',  x1:-104,z1:-32, x2:-6,  z2:12,  fill:'rgba(213,243,106,.07)', lx:-55,lz:-13},
- {name:'NEWBOLD',      x1:-104,z1:12,  x2:-6,  z2:104, fill:'rgba(168,122,90,.13)',  lx:-55,lz:58},
- {name:'DEEPLISH',     x1:6,   z1:-104,x2:104, z2:72,  fill:'rgba(94,168,122,.12)',  lx:55, lz:-70},
+ {name:'TOWN CENTRE',  x1:-104,z1:-32, x2:-6,  z2:104, fill:'rgba(213,243,106,.07)', lx:-55,lz:-13},
+ {name:'DEEPLISH',     x1:6,   z1:-104,x2:80,  z2:72,  fill:'rgba(94,168,122,.12)',  lx:43, lz:-70},
+ {name:'NEWBOLD',      x1:80,  z1:4,   x2:140, z2:76,  fill:'rgba(168,122,90,.13)',  lx:110,lz:58},
  {name:'STATION APPROACH',x1:26,z1:72,x2:104, z2:104, fill:'rgba(255,196,107,.10)', lx:62, lz:74},
+ {name:'BAMFORD',      x1:-140,z1:-132,x2:-92, z2:-92, fill:'rgba(150,150,140,.13)', lx:-116,lz:-118},
+ {name:'NORDEN',       x1:-92, z1:-132,x2:-20, z2:-92, fill:'rgba(122,168,190,.12)', lx:-56,lz:-118},
+ {name:'FALINGE',      x1:28,  z1:-96, x2:72,  z2:-60, fill:'rgba(190,150,110,.13)', lx:50, lz:-84},
+ {name:'HEYWOOD',      x1:-145,z1:-24, x2:-96, z2:64,  fill:'rgba(168,110,140,.12)', lx:-121,lz:20},
+ {name:'CASTLETON',    x1:-145,z1:64,  x2:-64, z2:128, fill:'rgba(110,160,150,.12)', lx:-105,lz:100},
+ {name:'KINGSWAY',     x1:6,   z1:104, x2:96,  z2:128, fill:'rgba(200,170,90,.12)',  lx:38, lz:116},
+ {name:'MIDDLETON',    x1:56,  z1:128, x2:96,  z2:137, fill:'rgba(190,130,90,.12)',  lx:76, lz:132},
+ {name:'MANCHESTER',   x1:56,  z1:137, x2:96,  z2:145, fill:'rgba(150,150,170,.14)', lx:76, lz:141},
 ];
 /* POI markers: key into POI (live coords) or fixed x/z for un-POI'd spots.
    kind drives icon+colour; dx/dy = label offset in px (hand-tuned so the
@@ -17111,6 +17446,7 @@ const MARKERS=[
  {label:'Asda · Dane St', x:-45.4, z:-16,kind:'shop',  dx:0,  dy:-14},
  {poi:'cafe',   label:'Bridge Café',     kind:'food',  dx:0,  dy:16},
  {poi:'home',   label:'Your room',       kind:'home',  dx:-4, dy:-14},
+ {label:'Moss Street · Sunny', x:108, z:28.5, kind:'home', dx:0, dy:18},
  {poi:'depot',  label:"Haji's Cash & Carry",kind:'shop',dx:0, dy:-15},
  {poi:'station',label:'Rochdale Station',kind:'station',dx:0, dy:-15},
  {label:'Bus stop', x:8.6,  z:22,  kind:'bus', dx:12, dy:4},
@@ -17126,8 +17462,8 @@ const KIND={
 };
 const ROAD_LABELS=[ // [text,x,z,rotated?]
  ['MILKSTONE ROAD',46,-8.5,0],['DANE STREET',-46,-8.5,0],
- ['HARE STREET',48,-36.5,0],['MOSS STREET',-48,27.5,0],
- ['MILNROW ROAD',-30,59.5,0],['SPOTLAND ROAD',-56,-36.5,0],
+ ['HARE STREET',48,-36.5,0],['MOSS STREET',104,27.5,0],
+ ['MILNROW ROAD',96,59.5,0],['SPOTLAND ROAD',-56,-36.5,0],
  ['TWEEDALE STREET',36.5,-48,1],['DEEPLISH STREET',36.5,48,1],
 ];
 
@@ -17179,7 +17515,7 @@ root.querySelector('#fullMapLegend').innerHTML=
  '<span><b style="color:#d5f36a">⌂</b> Home</span>'+
  '<span><b style="color:#fff">T</b> Station</span>'+
  '<span style="margin-left:auto">River Roch crossings: '+
- 'Milkstone Rd &amp; Moss St bridges only · <b style="color:#fff">M</b>/tap ✕ to close</span>';
+ 'Milkstone Rd, Moss St &amp; Norden bridges · <b style="color:#fff">M</b>/tap ✕ to close</span>';
 
 /* ---------- open / close ---------- */
 let open=false,timer=0;
@@ -17239,8 +17575,11 @@ function draw(){
  g.fillStyle='#33393e';rect(-60,43,60,65);                   // industrial south
  /* roads (x=0 is the river, not a road; z=0 is the wide Milkstone Rd) */
  g.fillStyle='#454e55';
- for(const r of ROADS){if(r===0)continue;rect(r-5,-FM.extent,r+5,FM.extent)}
- for(const r of ROADS){const w=r===0?12:10;rect(-FM.extent,r-w/2,FM.extent,r+w/2)}
+ for(const r of ROADS){if(r===0)continue;
+  rect(r-5,-FM.coreExtent,r+5,FM.coreExtent)}
+ for(const r of ROADS){const w=r===0?12:10,
+  e=(r===0||r===32)?FM.extent:FM.coreExtent; /* through-roads to Heywood/Newbold */
+  rect(-e,r-w/2,e,r+w/2)}
  /* river + banks, then bridge decks over it */
  g.fillStyle='#274b5c';rect(-FM.riverHalf,-FM.extent,FM.riverHalf,FM.extent);
  g.fillStyle='rgba(159,216,255,.25)';
@@ -17254,8 +17593,8 @@ function draw(){
  }
  /* railway across the south + station block */
  g.strokeStyle='#0d1114';g.lineWidth=3;g.setLineDash([7,5]);
- g.beginPath();g.moveTo(X(-FM.extent),Y(FM.railwayZ));
- g.lineTo(X(FM.extent),Y(FM.railwayZ));g.stroke();g.setLineDash([]);
+ g.beginPath();g.moveTo(X(-FM.coreExtent),Y(FM.railwayZ));
+ g.lineTo(X(FM.coreExtent),Y(FM.railwayZ));g.stroke();g.setLineDash([]);
  /* district + road + river labels */
  g.textAlign='center';g.textBaseline='middle';
  g.fillStyle='rgba(242,244,245,.34)';
@@ -17628,7 +17967,7 @@ function loop(){requestAnimationFrame(loop);
   if(typeof updateRoutines==='function')updateRoutines(dt);else updateNPCs(dt);
   if(typeof updateFiveAside==='function')updateFiveAside(dt);
   if(typeof updateStory2==='function')updateStory2(dt); /* after fiveaside: sw04 sees faPlayed same frame */
-  updateCars(dt);updateBus(dt);if(typeof updateExpansionV09==='function')updateExpansionV09(dt);if(typeof updateCombatPolice==='function')updateCombatPolice(dt);
+  updateCars(dt);updateBus(dt);if(typeof updateExpansionV09==='function')updateExpansionV09(dt);if(typeof updateCombatPolice==='function')updateCombatPolice(dt);if(typeof updateIncident==='function')updateIncident(dt);
   if(typeof updateVehicles==='function')updateVehicles(dt);
   if(typeof updateInteriors==='function')updateInteriors(dt);
   if(typeof updateInteriors2==='function')updateInteriors2(dt);
@@ -18553,9 +18892,10 @@ function tier(id){return tierOf(get(id))}
 /* ---------- district lookup (mirrors placeName geography) ---------- */
 function districtAt(x,z){
  if(Math.abs(x)<7)return null;                 // on the river / a bridge
+ if(x>80&&z>4&&z<76)return'newbold';           // Newbold east (v1.0)
  if(x>7)return'deeplish';
  if(z<-32&&x<-32)return'spotland';
- if(z>10)return'newbold';
+ if(z>10)return'towncentre';                   // west/south-west (was Newbold)
  return'towncentre';
 }
 function hereDistrict(){
@@ -20038,6 +20378,876 @@ window.__ATR_LOD={
  scan:()=>scanProps(),
  props:()=>LOD.props.length,
  memory:()=>LOD.mem.length?LOD.mem[LOD.mem.length-1]:sampleMemory(),
+};
+})();
+
+/* v1.0 order: VAULT (wraps jump/movePlayer) then SAVESAFETY very end -
+   savesafety must be OUTERMOST saveGame/loadGame wrap per its header;
+   vault touches movement only, so no wrap conflict. */
+/*
+ * AFTER THE REIGN v1.0 — climb/vault low walls + foot placement.
+ *
+ * NR inspiration (fix-climb / fix-feet, see dev/nr-inspiration.md #4),
+ * adapted to ATR metres and colliders — no NR constants copied:
+ *   - climb-first / jump-fallback on the SAME button: Space and the touch
+ *     JUMP button both call jump(), which this module wraps. If a vault
+ *     plan is proven, jump vaults; otherwise the original jump runs.
+ *   - a plan is only offered when approach + obstacle + landing are proven
+ *     clear (thin-obstacle proof, 5-sample landing check, no NPC/car/bus
+ *     on the landing spot, inside world bounds, not indoors).
+ *   - smoothstep arc over the obstacle, landing re-checked at t>0.68;
+ *     if it filled up mid-vault, abort returns to the exact start point.
+ *   - foot placement: foot-pitch compensation through the gait cycle and
+ *     a landing dip, applied as a guarded overlay after movePlayer (so it
+ *     layers on anim-v08 / bone-pose without editing either).
+ *
+ * VAULTABLE RULE (parapets stay un-vaultable):
+ *   collider height 0.35–1.15 m AND thin dimension <= 1.8 m, unless the
+ *   collider is explicitly tagged c.noVault. River parapets are h=1.4 and
+ *   bank walls h=2, so they fail the height test by construction — the
+ *   river stays a navigation feature, bridges stay the crossings.
+ *   Tagging runs once at splice time (all world modules have already
+ *   pushed their colliders if this splices at the end of atr.js) and can
+ *   be re-run / overridden via __ATR_VAULT.tag(collider, bool).
+ *
+ * INTEGRATION (2 edits, no atr.js logic changes):
+ *   1. build.py: add ("/*__VAULT_V10__*\/", "vault-v10.js") to the marker
+ *      list. (Written with an escaped slash here so this comment does not
+ *      terminate early; the real marker has no backslash.)
+ *   2. atr.js: add the marker at the END of the file, after
+ *      /*__LOD_V09__*\/ — it must splice after jump(), movePlayer(),
+ *      player, colliders and every world module that pushes colliders.
+ *   No loop edit: movePlayer is wrapped, and the wrap is a no-op pass-
+ *   through whenever the player is not vaulting (foot overlay excepted).
+ *   Kill switch: localStorage 'atr.vaultEnabled' = '0', or
+ *   __ATR_VAULT.setEnabled(false) — jump/movePlayer revert to originals.
+ *
+ * Touch discoverability: when a vault plan is available and the player is
+ * on foot, the JUMP button label reads VAULT (restored to JUMP otherwise;
+ * never touched while driving, where it reads BRAKE).
+ *
+ * QA hooks: window.__ATR_VAULT {state(), plan(), tryVault(), tag(c,on),
+ *           setEnabled(on), config}
+ */
+(function () {
+  'use strict';
+  if (typeof player === 'undefined' || typeof colliders === 'undefined' ||
+      typeof jump !== 'function' || typeof movePlayer !== 'function') {
+    if (typeof console !== 'undefined') console.warn('[vault] core globals missing — module inert');
+    return;
+  }
+  if (window.__ATR_VAULT) return; // double-splice guard
+
+  var CFG = {
+    minH: 0.35,        // below this you just step over / ignore
+    maxH: 1.15,        // vault ceiling — parapets (1.4) and banks (2) excluded
+    maxThick: 1.8,     // thin-obstacle proof: no vaulting into/through houses
+    reach: 1.15,       // how far ahead the obstacle face may be
+    landClear: 0.55,   // landing centre offset beyond the far face
+    radius: 0.42,      // player collision radius (matches movePlayer)
+    recheckT: 0.68     // landing re-proof point (NR rule)
+  };
+
+  var enabled = true;
+  try { enabled = localStorage.getItem('atr.vaultEnabled') !== '0'; } catch (e) {}
+
+  var vault = null;    // active vault state or null
+  var stats = { offered: 0, done: 0, aborted: 0, tagged: 0 };
+  var foot = { wasGrounded: true, fallSpeed: 0, dipT: 0, dipAmt: 0 };
+  var labelT = 0;
+
+  /* ---------- collider tagging ---------- */
+  function tagCollider(c, on) {
+    if (!c) return false;
+    if (on === false) { c.noVault = true; c.vaultable = false; return false; }
+    if (on === true) { c.noVault = false; c.vaultable = true; return true; }
+    var w = c.x2 - c.x1, d = c.z2 - c.z1;
+    c.vaultable = !c.noVault && c.h >= CFG.minH && c.h <= CFG.maxH &&
+                  Math.min(w, d) <= CFG.maxThick;
+    return c.vaultable;
+  }
+  function tagAll() {
+    stats.tagged = 0;
+    for (var i = 0; i < colliders.length; i++)
+      if (tagCollider(colliders[i])) stats.tagged++;
+    return stats.tagged;
+  }
+  tagAll();
+
+  /* ---------- helpers (all globals guarded) ---------- */
+  function clampN(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function smooth(t) { return t * t * (3 - 2 * t); }
+  function inside() {
+    return typeof isInside === 'function' && isInside();
+  }
+  function drivingNow() {
+    return typeof driving !== 'undefined' && !!driving.car;
+  }
+  function facing() {
+    var vx = player.vel ? player.vel.x : 0, vz = player.vel ? player.vel.z : 0;
+    var sp = Math.hypot(vx, vz);
+    if (sp > 0.6) return { x: vx / sp, z: vz / sp };
+    return { x: Math.sin(player.heading), z: Math.cos(player.heading) };
+  }
+  // Is (x,z) free to stand on? Any collider taller than a step, expanded by
+  // the player radius, blocks — except the obstacle being vaulted.
+  function standClear(x, z, except) {
+    var bound = (typeof BOUND !== 'undefined') ? BOUND : 1e9;
+    if (Math.abs(x) > bound || Math.abs(z) > bound) return false;
+    for (var i = 0; i < colliders.length; i++) {
+      var c = colliders[i];
+      if (c === except || c.h <= CFG.minH) continue;
+      if (typeof colliderAppliesAtY === 'function' && !colliderAppliesAtY(c, 0)) continue;
+      if (x > c.x1 - CFG.radius && x < c.x2 + CFG.radius &&
+          z > c.z1 - CFG.radius && z < c.z2 + CFG.radius) return false;
+    }
+    return true;
+  }
+  function landingOccupied(x, z) {
+    var i, o;
+    if (typeof npcs !== 'undefined')
+      for (i = 0; i < npcs.length; i++) {
+        o = npcs[i].g ? npcs[i].g.position : npcs[i];
+        if (o && Math.hypot(o.x - x, o.z - z) < 0.85) return true;
+      }
+    if (typeof cars !== 'undefined')
+      for (i = 0; i < cars.length; i++) {
+        o = cars[i].g ? cars[i].g.position : cars[i];
+        if (o && Math.hypot(o.x - x, o.z - z) < 2.0) return true;
+      }
+    if (typeof parkedGroups !== 'undefined')
+      for (i = 0; i < parkedGroups.length; i++) {
+        o = parkedGroups[i].g ? parkedGroups[i].g.position : parkedGroups[i];
+        if (o && Math.hypot(o.x - x, o.z - z) < 2.0) return true;
+      }
+    if (typeof bus !== 'undefined' && bus && bus.g &&
+        Math.hypot(bus.g.position.x - x, bus.g.position.z - z) < 2.6) return true;
+    return false;
+  }
+
+  /* ---------- vault plan (proven before it is offered) ---------- */
+  function planVault() {
+    if (!enabled || vault || drivingNow() || inside()) return null;
+    if (typeof S !== 'undefined' && !S.started) return null;
+    if (!player.onGround || Math.abs(player.pos.y) > 0.05) return null;
+    var dir = facing(), px = player.pos.x, pz = player.pos.z;
+    var best = null;
+    for (var i = 0; i < colliders.length; i++) {
+      var c = colliders[i];
+      if (c.vaultable === undefined) tagCollider(c); // late-pushed colliders
+      if (!c.vaultable) continue;
+      // Ray vs AABB (slab test) along facing, face within reach.
+      var tmin = 0, tmax = Infinity, ok = true;
+      var axes = [[px, dir.x, c.x1, c.x2], [pz, dir.z, c.z1, c.z2]];
+      for (var a = 0; a < 2; a++) {
+        var o = axes[a][0], d = axes[a][1], lo = axes[a][2], hi = axes[a][3];
+        if (Math.abs(d) < 1e-6) { if (o < lo || o > hi) { ok = false; break; } }
+        else {
+          var t1 = (lo - o) / d, t2 = (hi - o) / d;
+          if (t1 > t2) { var tmp = t1; t1 = t2; t2 = tmp; }
+          tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+          if (tmin > tmax) { ok = false; break; }
+        }
+      }
+      if (!ok || tmin > CFG.reach || tmax < 0.1) continue;
+      var thick = tmax - Math.max(tmin, 0);
+      if (thick > CFG.maxThick) continue; // thin-obstacle proof, along path
+      var landT = tmax + CFG.landClear;
+      var lx = px + dir.x * landT, lz = pz + dir.z * landT;
+      // 5-sample landing proof: centre + cross offsets.
+      var perp = { x: -dir.z, z: dir.x }, clear = true;
+      var samples = [[0, 0], [0.3, 0], [-0.3, 0], [0, 0.3], [0, -0.3]];
+      for (var s = 0; s < samples.length; s++) {
+        var sx = lx + perp.x * samples[s][0] + dir.x * samples[s][1];
+        var sz = lz + perp.z * samples[s][0] + dir.z * samples[s][1];
+        if (!standClear(sx, sz, c)) { clear = false; break; }
+      }
+      if (!clear || landingOccupied(lx, lz)) continue;
+      if (!best || tmin < best.faceT)
+        best = { c: c, dir: dir, faceT: tmin, landT: landT,
+                 from: { x: px, z: pz }, to: { x: lx, z: lz }, h: c.h };
+    }
+    return best;
+  }
+
+  function startVault(plan) {
+    var dist = plan.landT;
+    vault = {
+      plan: plan, t: 0, aborting: false, rechecked: false,
+      dur: clampN(0.42 + dist * 0.09 + plan.h * 0.12, 0.45, 0.75),
+      peak: plan.h + 0.38
+    };
+    player.onGround = false; player.vy = 0;
+    player.heading = Math.atan2(plan.dir.x, plan.dir.z);
+    stats.offered++;
+    return true;
+  }
+  function tryVault() {
+    var plan = planVault();
+    return plan ? startVault(plan) : false;
+  }
+
+  function stepVault(dt) {
+    var v = vault, p = v.plan;
+    v.t += dt / v.dur;
+    var t = clampN(v.t, 0, 1);
+    if (!v.aborting && !v.rechecked && t > CFG.recheckT) {
+      v.rechecked = true;
+      if (!standClear(p.to.x, p.to.z, p.c) || landingOccupied(p.to.x, p.to.z)) {
+        v.aborting = true; stats.aborted++;
+      }
+    }
+    var k = v.aborting ? smooth(1 - t) : smooth(t);
+    player.pos.x = p.from.x + (p.to.x - p.from.x) * k;
+    player.pos.z = p.from.z + (p.to.z - p.from.z) * k;
+    player.pos.y = Math.sin(k * Math.PI) * v.peak;
+    player.vel.x = p.dir.x * (v.aborting ? -2 : 3.2);
+    player.vel.z = p.dir.z * (v.aborting ? -2 : 3.2);
+    player.heading = Math.atan2(p.dir.x, p.dir.z);
+    if (player.rig && player.rig.g) {
+      player.rig.g.position.copy(player.pos);
+      player.rig.g.rotation.y = player.heading;
+      poseVault(k);
+    }
+    if (v.t >= 1) {
+      var done = !v.aborting;
+      player.pos.x = done ? p.to.x : p.from.x;
+      player.pos.z = done ? p.to.z : p.from.z;
+      player.pos.y = 0; player.vy = 0; player.onGround = true;
+      player.vel.x = done ? p.dir.x * 2.2 : 0;
+      player.vel.z = done ? p.dir.z * 2.2 : 0;
+      if (player.rig && player.rig.g) player.rig.g.position.copy(player.pos);
+      if (done) { stats.done++; foot.dipT = 0.22; foot.dipAmt = 0.35; }
+      vault = null;
+    }
+  }
+
+  /* ---------- poses (guarded: procedural rig + cast bones) ---------- */
+  function poseVault(k) {
+    var rig = player.rig, tuck = Math.sin(k * Math.PI);
+    try {
+      if (rig.legL) rig.legL.rotation.x = -0.9 * tuck;   // knees up over
+      if (rig.legR) rig.legR.rotation.x = 0.55 * tuck;   // trail leg back
+      if (rig.armL) rig.armL.rotation.x = -1.15 * tuck;  // hands plant
+      if (rig.armR) rig.armR.rotation.x = -1.15 * tuck;
+      rig.animInput = rig.animInput || {};
+      rig.animInput.vaulting = true; rig.animInput.vaultT = k;
+      var B = rig.bones;
+      if (B) {
+        if (B.L_Thigh) B.L_Thigh.rotation.x -= 0.7 * tuck;
+        if (B.R_Thigh) B.R_Thigh.rotation.x += 0.4 * tuck;
+        if (B.L_UpperArm) B.L_UpperArm.rotation.x -= 0.8 * tuck;
+        if (B.R_UpperArm) B.R_UpperArm.rotation.x -= 0.8 * tuck;
+        if (B.Spine) B.Spine.rotation.x += 0.3 * tuck;
+      }
+    } catch (e) { /* pose is cosmetic; never break movement */ }
+  }
+
+  /* Foot placement overlay, run after the real movePlayer:
+   *  - foot-pitch compensation: counter-rotate feet through stance so the
+   *    sole stays flatter instead of toe-dragging (cast bones if present,
+   *    small whole-leg correction on the procedural rig).
+   *  - landing dip: on touchdown after a fall/vault, hips drop briefly. */
+  function footOverlay(dt) {
+    var rig = player.rig;
+    if (!rig || !rig.g) return;
+    var spd = Math.hypot(player.vel.x, player.vel.z);
+    if (!player.onGround) foot.fallSpeed = Math.max(foot.fallSpeed, -player.vy);
+    if (player.onGround && !foot.wasGrounded && foot.fallSpeed > 2.5) {
+      foot.dipT = 0.26;
+      foot.dipAmt = clampN(foot.fallSpeed / 9, 0.25, 1);
+    }
+    if (player.onGround) foot.fallSpeed = 0;
+    foot.wasGrounded = player.onGround;
+    if (foot.dipT > 0) foot.dipT = Math.max(0, foot.dipT - dt);
+    var dip = foot.dipT > 0
+      ? Math.sin((1 - foot.dipT / 0.26) * Math.PI) * foot.dipAmt : 0;
+    try {
+      var gait = clampN(spd / 5, 0, 1), phase = rig.phase || 0;
+      var pitchL = Math.cos(phase) * 0.22 * gait;
+      var pitchR = Math.cos(phase + Math.PI) * 0.22 * gait;
+      if (rig.bones) {
+        if (rig.bones.L_Foot) rig.bones.L_Foot.rotation.x += pitchL;
+        if (rig.bones.R_Foot) rig.bones.R_Foot.rotation.x += pitchR;
+      } else if (player.onGround && spd > 0.4) {
+        if (rig.legL) rig.legL.rotation.x += pitchL * 0.35;
+        if (rig.legR) rig.legR.rotation.x += pitchR * 0.35;
+      }
+      if (dip > 0.01) {
+        rig.g.position.y = player.pos.y - 0.13 * dip;
+        if (rig.legL) rig.legL.rotation.x -= 0.35 * dip;
+        if (rig.legR) rig.legR.rotation.x -= 0.35 * dip;
+      }
+      rig.animInput = rig.animInput || {};
+      if (!vault) { rig.animInput.vaulting = false; }
+      rig.animInput.landDip = dip;
+    } catch (e) { /* cosmetic only */ }
+  }
+
+  /* ---------- touch button label ---------- */
+  function updateLabel(dt) {
+    labelT -= dt;
+    if (labelT > 0) return;
+    labelT = 0.18;
+    try {
+      var btn = document.getElementById('jumpBtn');
+      if (!btn || drivingNow()) return;
+      var want = (enabled && planVault()) ? 'VAULT' : 'JUMP';
+      if (btn.textContent !== want) btn.textContent = want;
+    } catch (e) {}
+  }
+
+  /* ---------- wraps: climb-first jump, vault-aware movement ---------- */
+  var origJump = jump, origMove = movePlayer;
+  jump = function () {           // eslint-disable-line no-global-assign
+    if (enabled && !vault && tryVault()) return;
+    origJump();
+  };
+  movePlayer = function (dt) {   // eslint-disable-line no-global-assign
+    if (enabled && vault) { stepVault(dt); return; }
+    origMove(dt);
+    if (enabled && !drivingNow()) { footOverlay(dt); updateLabel(dt); }
+  };
+
+  window.__ATR_VAULT = {
+    config: CFG,
+    state: function () {
+      return { enabled: enabled, vaulting: !!vault,
+               t: vault ? +vault.t.toFixed(2) : null,
+               aborting: vault ? vault.aborting : false,
+               canVault: !!planVault(), stats: stats };
+    },
+    plan: planVault,
+    tryVault: tryVault,
+    tag: tagCollider,
+    retag: tagAll,
+    setEnabled: function (on) {
+      enabled = !!on;
+      if (!enabled && vault) { // restore start, never strand the player
+        player.pos.x = vault.plan.from.x; player.pos.z = vault.plan.from.z;
+        player.pos.y = 0; player.onGround = true; vault = null;
+      }
+      try { localStorage.setItem('atr.vaultEnabled', enabled ? '1' : '0'); } catch (e) {}
+      return enabled;
+    }
+  };
+})();
+
+/* ============================================================================
+   AFTER THE REIGN v1.0 — save safety pack (backup / heal / export / import /
+   future-save guard / confirm-token wipe). Self-contained, paste-ready.
+
+   INTEGRATION (2 edits, same marker pattern as the other modules):
+     1) build.py: add marker tuple mapping the SAVESAFETY marker comment
+        (slash-star __SAVESAFETY__ star-slash) to "savesafety-v10.js".
+     2) atr.js: put that marker at the very END of the file, AFTER the
+        LOD_V09 marker. Order matters: this module wraps saveGame/loadGame
+        and must sit OUTERMOST — outside customise-v07's wraps and outside
+        factions-v09's saveGame rebate wrap — so the backup snapshot is
+        taken before any of them write, and the checksum stamp is applied
+        to the final stored JSON after the rebate has settled.
+        No template edit, no loop() edit. UI self-injects (a BACKUP button
+        joins #sysBtns if present; panel is its own overlay).
+
+   WHAT IT DOES
+     - BACKUP SLOT: before a save overwrites the primary, the current
+       primary (if it validates) is copied to '<SAVE_KEY>_backup', at most
+       once per 120s (autosave runs every ~6s; a 6-second-old backup is
+       no use against a bad write). Seeded on first save if missing.
+       backupNow() forces a snapshot; restoreBackup() swaps it back in
+       (current primary is snapshotted to quarantine first).
+     - CHECKSUM STAMP: after every successful save the stored JSON gains
+       _meta {v:1, at:<ms>, sum:<fnv1a of the save without _meta>}.
+       loadGame Object.assigns it into S and saveGame spreads it back —
+       harmless, and the stamp is refreshed on every write. Legacy saves
+       (no _meta, incl. the v4->v5 migration copy) are accepted as-is.
+     - HEAL CORRUPT SAVE: a boot scan runs at module init — after atr.js
+       has defined save/load but before the player can tap ENTER, so
+       loadGame only ever sees the healed primary. Cases:
+         * primary unparseable / wrong shape / checksum mismatch:
+           salvage is attempted (truncated-JSON repair), then field-level
+           repair; if that fails and the backup validates, the backup is
+           restored. The corrupt raw is kept in '<SAVE_KEY>_corrupt'
+           (single slot, capped) — never silently thrown away.
+         * primary parseable but fields absurd (NaN-ish, negative day,
+           time 99, px a string...): known fields are clamped/repaired,
+           unknown module fields are preserved untouched.
+         * primary AND backup unrecoverable: both raws quarantined,
+           primary removed so the game starts fresh instead of
+           crash-looping on CONTINUE. A notice is shown.
+         * primary ABSENT but backup present: NOT auto-restored. That is
+           exactly what NEW GAME's wipe looks like, and resurrecting a
+           wiped save would be worse than losing one. The panel offers
+           manual restore instead. (The module also hooks #newBtn in the
+           capture phase: on the armed "TAP AGAIN TO WIPE SAVE" tap it
+           clears backup+quarantine too, so a real wipe is a full wipe.)
+     - FUTURE-SAVE GUARD: if the stored save carries _meta.v (or an
+       imported envelope format) newer than this build understands
+       (FORMAT=1), loadGame refuses it and saveGame is blocked from
+       overwriting it — an old build must never downgrade-clobber a
+       newer save via autosave. The raw is left byte-identical. The
+       player can export it, or explicitly discard it (token wipe), or
+       resolveFuture('overwrite') which quarantines the future raw
+       first, then unblocks saving.
+     - EXPORT: envelope {app, kind:'save-export', format, exportedAt,
+       save} as a .json download, clipboard copy (with textarea
+       fallback), or shown in the panel textarea for manual copy.
+       Success is only reported after the mechanism actually resolves;
+       the textarea is always offered because sandboxed pages can
+       silently swallow downloads.
+     - IMPORT: file picker or pasted JSON; envelope or bare save object
+       both accepted. Validated + healed + future-checked before
+       anything is written; current primary is force-snapshotted to the
+       backup slot first. API returns {ok, reload:true} — the panel
+       then reloads so every module re-reads state cleanly.
+     - CONFIRM-TOKEN WIPE: requestWipeToken() mints a single-use token
+       (e.g. WIPE-7K2Q, 60s expiry, 3 attempts). wipe(token) with the
+       exact token removes primary + v4 + backup + quarantine. The
+       panel shows the token and makes the player type it back. No
+       token, no wipe — a stray tap can never do it.
+
+   HOOKS: window.__ATR_SAVESAFE {state, scan, backupNow, restoreBackup,
+     exportJSON, exportDownload, exportClipboard, importJSON,
+     requestWipeToken, wipe, resolveFuture, validate, heal, open, close}
+   All globals (S, SAVE_KEY, saveGame, loadGame, say) are read
+   defensively; with no document the UI is skipped and the logic still
+   runs (that is how the stub harness verifies it).
+   ============================================================================ */
+(function(){
+'use strict';
+const root=(typeof window!=='undefined')?window:globalThis;
+if(root.__ATR_SAVESAFE)return; /* spliced twice: no-op */
+const G=(n)=>{try{return eval('typeof '+n+'!=="undefined"?'+n+':undefined')}catch(e){return undefined}};
+const FORMAT=1;                 /* save format this build understands */
+const BACKUP_EVERY_MS=120000;   /* min gap between automatic snapshots */
+const TOKEN_TTL_MS=60000;
+
+function primaryKey(){const k=G('SAVE_KEY');return typeof k==='string'?k:'afterTheReign_save_v5'}
+function legacyKey(){const k=G('SAVE_KEY_V4');return typeof k==='string'?k:'afterTheReign_save_v4'}
+const backupKey=()=>primaryKey()+'_backup';
+const corruptKey=()=>primaryKey()+'_corrupt';
+const store=()=>{try{return localStorage}catch(e){return null}};
+function get(k){try{const s=store();return s?s.getItem(k):null}catch(e){return null}}
+function set(k,v){try{const s=store();if(!s)return false;s.setItem(k,v);return true}catch(e){return false}}
+function del(k){try{const s=store();if(s)s.removeItem(k)}catch(e){}}
+function notify(msg){const say=G('say');if(typeof say==='function'){try{say('',msg)}catch(e){}}
+  state.lastNotice=msg}
+
+const state={future:false,futureVersion:null,healed:null,lastBackupAt:0,
+  backupAvailable:false,lastNotice:null,saveBlocked:false,scanned:false};
+let wipeToken=null,wipeTokenAt=0,wipeAttempts=0;
+
+/* ---------- checksum (FNV-1a over canonical JSON without _meta) ---------- */
+function canonical(obj){const c={};for(const k of Object.keys(obj).sort())
+  if(k!=='_meta')c[k]=obj[k];return JSON.stringify(c)}
+function checksum(obj){const s=canonical(obj);let h=0x811c9dc5;
+  for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,0x01000193)>>>0}
+  return h.toString(16).padStart(8,'0')}
+function stamp(obj){obj._meta={v:FORMAT,at:Date.now(),sum:checksum(obj)};return obj}
+
+/* ---------- validation / heal ---------- */
+const isObj=(o)=>!!o&&typeof o==='object'&&!Array.isArray(o);
+const fin=(n)=>typeof n==='number'&&isFinite(n);
+function futureVersionOf(obj){
+  if(!isObj(obj))return null;
+  if(isObj(obj._meta)&&fin(obj._meta.v)&&obj._meta.v>FORMAT)return obj._meta.v;
+  if(fin(obj._v)&&obj._v>FORMAT)return obj._v;
+  return null}
+/* Field-level repair of the known core fields. Unknown module fields
+   (fw, econ, factions, prop, phone...) pass through untouched — they
+   merge lazily in their own modules. Returns {obj, fixes:[...]}. */
+function healFields(input){
+  const o=Object.assign({},input),fixes=[];
+  const num=(k,def,min,max,int)=>{if(!fin(o[k])){if(o[k]!==undefined)fixes.push(k+' reset');
+      o[k]=def;return}
+    let v=int?Math.round(o[k]):o[k];v=Math.max(min,Math.min(max,v));
+    if(v!==o[k]){fixes.push(k+' clamped');o[k]=v}};
+  num('cash',120,-100000,10000000,false);
+  num('rep',0,-1000,100000,false);
+  num('mission',0,0,10000,true);
+  num('jobIdx',0,0,10000,true);
+  num('day',1,1,100000,true);
+  if(!fin(o.time)||o.time<0||o.time>=24){if(o.time!==undefined)fixes.push('time reset');o.time=9.2}
+  if(o.talked!==undefined&&!Array.isArray(o.talked)){fixes.push('talked reset');o.talked=[]}
+  if(Array.isArray(o.talked))o.talked=o.talked.filter(t=>typeof t==='string').slice(0,500);
+  for(const k of['px','pz'])if(o[k]!==undefined&&!fin(o[k])){fixes.push(k+' dropped');delete o[k]}
+  if((o.px===undefined)!==(o.pz===undefined)){fixes.push('half position dropped');
+    delete o.px;delete o.pz}
+  if(o.started!==undefined&&typeof o.started!=='boolean')o.started=!!o.started;
+  return{obj:o,fixes};
+}
+/* validate(raw) -> {ok, obj?, reason?, future?, fixes?}
+   ok means: parseable (or salvaged), plain object, not from the future,
+   checksum (if present) matches, core fields sane after heal. */
+function salvage(raw){
+  const tries=[raw+'}',raw+']}'];
+  const cut=raw.lastIndexOf(',');
+  if(cut>0)tries.push(raw.slice(0,cut)+'}');
+  const cut2=raw.lastIndexOf('}');
+  if(cut2>0)tries.push(raw.slice(0,cut2+1));
+  for(const t of tries){try{const o=JSON.parse(t);if(isObj(o))return o}catch(e){}}
+  return null;
+}
+function validate(raw){
+  if(typeof raw!=='string'||!raw)return{ok:false,reason:'empty'};
+  let obj=null,salvaged=false;
+  try{obj=JSON.parse(raw)}catch(e){obj=salvage(raw);salvaged=!!obj}
+  if(!isObj(obj))return{ok:false,reason:'unparseable'};
+  const fv=futureVersionOf(obj);
+  if(fv!==null)return{ok:false,future:fv,obj,reason:'future format v'+fv};
+  if(isObj(obj._meta)&&typeof obj._meta.sum==='string'&&!salvaged&&
+     obj._meta.sum!==checksum(obj))
+    return{ok:false,reason:'checksum mismatch',obj};
+  const h=healFields(obj);
+  return{ok:true,obj:h.obj,fixes:h.fixes,salvaged};
+}
+function quarantine(raw,reason){
+  if(!raw)return;
+  set(corruptKey(),JSON.stringify({at:Date.now(),reason:String(reason||'corrupt'),
+    raw:String(raw).slice(0,200000)}));
+}
+
+/* ---------- boot scan / heal ---------- */
+function scan(){
+  state.scanned=true;
+  const raw=get(primaryKey());
+  const bRaw=get(backupKey());
+  state.backupAvailable=!!(bRaw&&validate(bRaw).ok);
+  if(!raw)return{status:'no-primary',backupAvailable:state.backupAvailable};
+  const v=validate(raw);
+  if(v.future){state.future=true;state.futureVersion=v.future;state.saveBlocked=true;
+    notify('This save is from a newer version of the game. It has been left untouched — update the game to continue it.');
+    return{status:'future',version:v.future}}
+  if(v.ok){
+    if(v.salvaged||(v.fixes&&v.fixes.length)){
+      set(primaryKey(),JSON.stringify(stamp(v.obj)));
+      state.healed={how:v.salvaged?'salvage':'fields',fixes:v.fixes||[]};
+      notify('Your save had damage and was repaired.');
+      return{status:'healed',how:state.healed.how,fixes:v.fixes||[]};
+    }
+    return{status:'ok'};
+  }
+  /* primary corrupt: quarantine, then restore backup if it validates */
+  quarantine(raw,v.reason);
+  const bv=bRaw?validate(bRaw):{ok:false};
+  if(bv.ok){set(primaryKey(),JSON.stringify(stamp(bv.obj)));
+    state.healed={how:'backup',reason:v.reason};
+    notify('Your save was damaged, so the backup copy was restored.');
+    return{status:'healed',how:'backup',reason:v.reason}}
+  if(bRaw)quarantine(bRaw,'backup also corrupt: '+(bv.reason||'invalid'));
+  del(primaryKey());
+  state.healed={how:'fresh-start',reason:v.reason};
+  notify('Your save was too damaged to repair, so a fresh start was made. The damaged copy was kept aside.');
+  return{status:'healed',how:'fresh-start',reason:v.reason};
+}
+
+/* ---------- backup slot ---------- */
+function snapshotBackup(force){
+  const now=Date.now();
+  if(!force&&state.lastBackupAt&&now-state.lastBackupAt<BACKUP_EVERY_MS)
+    return{ok:false,reason:'throttled'};
+  const raw=get(primaryKey());
+  if(!raw)return{ok:false,reason:'no primary save'};
+  const v=validate(raw);
+  if(!v.ok)return{ok:false,reason:'primary not valid: '+(v.reason||'invalid')};
+  if(!set(backupKey(),raw))return{ok:false,reason:'storage write failed'};
+  state.lastBackupAt=now;state.backupAvailable=true;
+  return{ok:true,at:now};
+}
+function backupNow(){
+  /* If there is no primary yet but the game is running, save first. */
+  if(!get(primaryKey())){const sg=G('saveGame');
+    if(typeof sg==='function'&&!state.saveBlocked){try{sg(true)}catch(e){}}}
+  const r=snapshotBackup(true);
+  notify(r.ok?'Backup copy saved.':'Backup failed: '+r.reason+'.');
+  return r;
+}
+function restoreBackup(){
+  const bRaw=get(backupKey());
+  if(!bRaw)return{ok:false,reason:'no backup'};
+  const bv=validate(bRaw);
+  if(bv.future)return{ok:false,reason:'backup is from a newer version',future:bv.future};
+  if(!bv.ok)return{ok:false,reason:'backup invalid: '+bv.reason};
+  const cur=get(primaryKey());
+  if(cur)quarantine(cur,'pre-restore snapshot');
+  if(!set(primaryKey(),JSON.stringify(stamp(bv.obj))))
+    return{ok:false,reason:'storage write failed'};
+  state.future=false;state.futureVersion=null;state.saveBlocked=false;
+  notify('Backup restored. Reloading…');
+  return{ok:true,reload:true};
+}
+
+/* ---------- export / import ---------- */
+function exportObject(){
+  const raw=get(primaryKey());
+  const v=raw?validate(raw):{ok:false};
+  let save=null;
+  if(v.ok)save=v.obj;
+  else if(raw){try{save=JSON.parse(raw)}catch(e){save=null}}
+  if(!isObj(save))return null;
+  return{app:'after-the-reign',kind:'save-export',format:FORMAT,
+    exportedAt:new Date().toISOString(),save};
+}
+function exportJSON(){const e=exportObject();return e?JSON.stringify(e,null,2):null}
+function exportDownload(){
+  const text=exportJSON();
+  if(!text)return{ok:false,reason:'no save to export'};
+  try{
+    const e=exportObject();
+    const day=e&&e.save&&fin(e.save.day)?e.save.day:1;
+    const blob=new Blob([text],{type:'application/json'});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    a.href=url;a.download='after-the-reign-save-day'+day+'.json';
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>{try{URL.revokeObjectURL(url)}catch(err){}},4000);
+    return{ok:true,method:'download',note:'If no file arrived, use Copy instead — some in-app browsers swallow downloads.'};
+  }catch(err){return{ok:false,reason:'download failed: '+(err&&err.message||err)}}
+}
+function exportClipboard(){
+  const text=exportJSON();
+  if(!text)return Promise.resolve({ok:false,reason:'no save to export'});
+  const fallback=()=>{try{
+      const ta=document.createElement('textarea');
+      ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+      document.body.appendChild(ta);ta.select();
+      const ok=document.execCommand&&document.execCommand('copy');
+      ta.remove();
+      return{ok:!!ok,method:'clipboard-fallback',
+        reason:ok?undefined:'copy blocked — use the text box in the panel'};
+    }catch(e){return{ok:false,reason:'copy blocked — use the text box in the panel'}}};
+  try{
+    if(typeof navigator!=='undefined'&&navigator.clipboard&&
+       navigator.clipboard.writeText)
+      return navigator.clipboard.writeText(text)
+        .then(()=>({ok:true,method:'clipboard'}),()=>fallback());
+  }catch(e){}
+  return Promise.resolve(fallback());
+}
+function importJSON(text){
+  if(typeof text!=='string'||!text.trim())
+    return{ok:false,reason:'nothing to import'};
+  let parsed=null;
+  try{parsed=JSON.parse(text)}catch(e){return{ok:false,reason:'not valid JSON'}}
+  let saveObj=parsed;
+  if(isObj(parsed)&&parsed.kind==='save-export'){
+    if(fin(parsed.format)&&parsed.format>FORMAT)
+      return{ok:false,future:parsed.format,
+        reason:'export is from a newer version (format v'+parsed.format+')'};
+    saveObj=parsed.save;
+  }
+  if(!isObj(saveObj))return{ok:false,reason:'no save object found'};
+  const fv=futureVersionOf(saveObj);
+  if(fv!==null)return{ok:false,future:fv,
+    reason:'save is from a newer version (format v'+fv+')'};
+  /* Checksum, if present, must match — a hand-edited or truncated
+     import gets healed fields but a broken checksum means the file
+     itself is damaged; refuse rather than guess. */
+  if(isObj(saveObj._meta)&&typeof saveObj._meta.sum==='string'&&
+     saveObj._meta.sum!==checksum(saveObj))
+    return{ok:false,reason:'checksum mismatch — file is damaged or was edited'};
+  const h=healFields(saveObj);
+  snapshotBackup(true); /* current progress survives a bad import */
+  if(!set(primaryKey(),JSON.stringify(stamp(h.obj))))
+    return{ok:false,reason:'storage write failed'};
+  state.future=false;state.futureVersion=null;state.saveBlocked=false;
+  notify('Save imported. Reloading…');
+  return{ok:true,reload:true,fixes:h.fixes};
+}
+
+/* ---------- future-save resolution ---------- */
+function resolveFuture(action){
+  if(!state.future)return{ok:false,reason:'no future save present'};
+  if(action==='export')return{ok:true,action,json:exportJSON()};
+  if(action==='overwrite'){
+    quarantine(get(primaryKey()),'future save v'+state.futureVersion+' discarded by player');
+    state.future=false;state.futureVersion=null;state.saveBlocked=false;
+    notify('Newer save set aside. Saving is unblocked — your next save starts fresh here.');
+    return{ok:true,action};
+  }
+  return{ok:false,reason:'use export, overwrite, or the token wipe'};
+}
+
+/* ---------- confirm-token wipe ---------- */
+function requestWipeToken(){
+  const chars='ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let t='WIPE-';
+  for(let i=0;i<4;i++)t+=chars[Math.floor(Math.random()*chars.length)];
+  wipeToken=t;wipeTokenAt=Date.now();wipeAttempts=0;
+  return t;
+}
+function wipe(token){
+  if(!wipeToken)return{ok:false,reason:'no wipe requested — request a token first'};
+  if(Date.now()-wipeTokenAt>TOKEN_TTL_MS){wipeToken=null;
+    return{ok:false,reason:'token expired — request a new one'}}
+  if(String(token||'').trim().toUpperCase()!==wipeToken){
+    if(++wipeAttempts>=3){wipeToken=null;
+      return{ok:false,reason:'too many wrong attempts — token cancelled'}}
+    return{ok:false,reason:'token does not match'};
+  }
+  wipeToken=null;
+  del(primaryKey());del(legacyKey());del(backupKey());del(corruptKey());
+  state.future=false;state.futureVersion=null;state.saveBlocked=false;
+  state.backupAvailable=false;state.lastBackupAt=0;
+  notify('Save wiped.');
+  return{ok:true,reload:true};
+}
+
+/* ---------- guarded wraps around saveGame / loadGame ---------- */
+const _saveGame=G('saveGame'),_loadGame=G('loadGame');
+if(typeof _saveGame==='function'){
+  saveGame=function(quiet){
+    if(state.saveBlocked){
+      if(!quiet)notify('Saving is blocked: the existing save is from a newer version and must not be overwritten.');
+      return false;
+    }
+    snapshotBackup(false); /* pre-write snapshot of the outgoing primary */
+    const r=_saveGame.apply(this,arguments);
+    /* Stamp the final stored JSON (factions rebate may have re-saved
+       inside the inner call; this reads whatever actually landed). */
+    try{const raw=get(primaryKey());
+      if(raw){const o=JSON.parse(raw);
+        if(isObj(o)&&!futureVersionOf(o)){
+          set(primaryKey(),JSON.stringify(stamp(o)));
+          if(!get(backupKey()))snapshotBackup(true); /* seed backup */
+        }}}catch(e){}
+    return r;
+  };
+}
+if(typeof _loadGame==='function'){
+  loadGame=function(){
+    if(!state.scanned)scan();
+    if(state.future){
+      notify('This save is from a newer version of the game, so it was not loaded.');
+      return false;
+    }
+    return _loadGame.apply(this,arguments);
+  };
+}
+
+/* Boot scan: heal before ENTER can be tapped. */
+try{scan()}catch(e){}
+
+/* NEW GAME wipe must take the backup with it, or the panel would offer
+   to resurrect a save the player deliberately wiped. Capture phase so
+   this runs before atr.js's own handler reloads the page. */
+if(typeof document!=='undefined'){
+  try{const nb=document.getElementById('newBtn');
+    if(nb)nb.addEventListener('click',()=>{
+      if(/WIPE/i.test(nb.textContent||'')){del(backupKey());del(corruptKey());
+        state.backupAvailable=false}
+    },true)}catch(e){}
+}
+
+/* ---------- panel UI (self-injecting, skipped headless) ---------- */
+let panel=null;
+function el(tag,css,text){const d=document.createElement(tag);
+  if(css)d.style.cssText=css;if(text!=null)d.textContent=text;return d}
+function buildPanel(){
+  if(panel||typeof document==='undefined'||!document.body)return panel;
+  panel=el('div','position:fixed;inset:0;z-index:9;display:none;'+
+    'background:rgba(10,12,10,.72);align-items:center;justify-content:center;'+
+    'font-family:Arial,sans-serif');
+  const card=el('div','background:#171b16;color:#eef3ea;border:1px solid #3a4234;'+
+    'border-radius:14px;padding:16px;max-width:min(92vw,460px);max-height:92vh;'+
+    'overflow:auto;box-sizing:border-box');
+  card.appendChild(el('div','font-weight:800;font-size:17px;margin-bottom:4px',
+    'SAVE SAFETY'));
+  const status=el('div','font-size:12px;color:#b9c4a8;margin-bottom:10px');
+  status.id='atrSaveStatus';card.appendChild(status);
+  const btnCss='display:block;width:100%;margin:6px 0;padding:10px;'+
+    'border-radius:9px;border:1px solid #4a5540;background:#232a20;'+
+    'color:#eef3ea;font:700 13px Arial;cursor:pointer;text-align:left';
+  const mk=(label,fn)=>{const b=el('button',btnCss,label);
+    b.addEventListener('click',fn);card.appendChild(b);return b};
+  const say2=(m)=>{status.textContent=m};
+  mk('Back up now',()=>{const r=backupNow();
+    say2(r.ok?'Backup copy saved.':'Backup failed: '+r.reason);refresh()});
+  mk('Restore backup (reloads)',()=>{const r=restoreBackup();
+    if(r.ok)location.reload();else say2('Restore failed: '+r.reason)});
+  mk('Export save — download .json',()=>{const r=exportDownload();
+    say2(r.ok?('Download started. '+r.note):'Export failed: '+r.reason)});
+  mk('Export save — copy to clipboard',()=>{
+    exportClipboard().then(r=>say2(r.ok?'Save copied to clipboard.'
+      :'Copy failed: '+r.reason))});
+  const ta=el('textarea','width:100%;height:74px;box-sizing:border-box;'+
+    'background:#0f120e;color:#d8e6cc;border:1px solid #3a4234;'+
+    'border-radius:9px;padding:8px;font:11px monospace;margin:6px 0');
+  ta.placeholder='Export text appears here. To import, paste a save here (or pick a file below), then tap Import.';
+  card.appendChild(ta);
+  mk('Show export text',()=>{ta.value=exportJSON()||'';
+    say2(ta.value?'Copy this text somewhere safe.':'No save to export.')});
+  mk('Import from text box (reloads)',()=>{const r=importJSON(ta.value);
+    if(r.ok)location.reload();else say2('Import failed: '+r.reason)});
+  const file=el('input','display:block;margin:6px 0;color:#d8e6cc;font-size:12px');
+  file.type='file';file.accept='.json,application/json';
+  file.addEventListener('change',()=>{
+    const f=file.files&&file.files[0];if(!f)return;
+    const rd=new FileReader();
+    rd.onload=()=>{const r=importJSON(String(rd.result||''));
+      if(r.ok)location.reload();else say2('Import failed: '+r.reason)};
+    rd.readAsText(f)});
+  card.appendChild(file);
+  const wipeRow=el('div','margin-top:12px;border-top:1px solid #3a4234;padding-top:10px');
+  const wipeBtn=el('button',btnCss.replace('#232a20','#3a201c'),'Wipe save…');
+  const wipeBox=el('div','display:none');
+  const wipeMsg=el('div','font-size:12px;color:#f0c9c0;margin:6px 0');
+  const wipeInput=el('input','width:100%;box-sizing:border-box;padding:9px;'+
+    'border-radius:9px;border:1px solid #6b443c;background:#17100e;color:#fff;'+
+    'font:700 14px monospace;text-transform:uppercase');
+  const wipeGo=el('button',btnCss.replace('#232a20','#5a241c'),
+    'Type the code above, then tap here to wipe everything');
+  wipeBtn.addEventListener('click',()=>{
+    const t=requestWipeToken();wipeBox.style.display='block';
+    wipeMsg.textContent='This deletes your save AND its backup. '+
+      'Type this code to confirm: '+t+' (valid 60 seconds)';
+    wipeInput.value='';wipeInput.focus()});
+  wipeGo.addEventListener('click',()=>{const r=wipe(wipeInput.value);
+    if(r.ok)location.reload();else say2('Wipe failed: '+r.reason)});
+  wipeBox.appendChild(wipeMsg);wipeBox.appendChild(wipeInput);
+  wipeBox.appendChild(wipeGo);
+  wipeRow.appendChild(wipeBtn);wipeRow.appendChild(wipeBox);
+  card.appendChild(wipeRow);
+  mk('Close',()=>closePanel());
+  panel.appendChild(card);
+  panel.addEventListener('click',(e)=>{if(e.target===panel)closePanel()});
+  document.body.appendChild(panel);
+  function refresh(){
+    const bits=[];
+    bits.push(state.future?('Newer-version save present (v'+
+      state.futureVersion+') — protected, not loaded.')
+      :'Primary save: '+(get(primaryKey())?'present':'none'));
+    bits.push('Backup: '+(state.backupAvailable?'available':'none yet'));
+    if(state.healed)bits.push('Last repair: '+state.healed.how);
+    if(state.lastNotice)bits.push(state.lastNotice);
+    status.textContent=bits.join(' · ');
+  }
+  panel._refresh=refresh;
+  return panel;
+}
+function openPanel(){const p=buildPanel();if(!p)return false;
+  p.style.display='flex';if(p._refresh)p._refresh();return true}
+function closePanel(){if(panel)panel.style.display='none'}
+if(typeof document!=='undefined'&&document.body){
+  try{const cluster=document.getElementById('sysBtns');
+    if(cluster&&!document.getElementById('atrBackupBtn')){
+      const b=document.createElement('button');
+      b.id='atrBackupBtn';b.className='sysbtn panel';b.textContent='BACKUP';
+      b.addEventListener('click',openPanel);cluster.appendChild(b);
+    }}catch(e){}
+}
+
+/* ---------- hooks ---------- */
+root.__ATR_SAVESAFE={
+  state:()=>({future:state.future,futureVersion:state.futureVersion,
+    saveBlocked:state.saveBlocked,healed:state.healed,
+    backupAvailable:state.backupAvailable,lastBackupAt:state.lastBackupAt,
+    lastNotice:state.lastNotice,format:FORMAT,
+    keys:{primary:primaryKey(),legacy:legacyKey(),
+      backup:backupKey(),corrupt:corruptKey()}}),
+  scan,backupNow,restoreBackup,exportJSON,exportDownload,exportClipboard,
+  importJSON,requestWipeToken,wipe,resolveFuture,validate,
+  heal:(raw)=>validate(raw),open:openPanel,close:closePanel,
 };
 })();
 
